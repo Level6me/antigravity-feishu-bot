@@ -28,6 +28,24 @@ def sanitize_feishu_markdown(text):
     return _MD_IMAGE_RE.sub(_replace, text)
 
 
+def format_elapsed_duration(seconds) -> str:
+    """Format elapsed seconds into concise Chinese duration (seconds / minutes / hours)."""
+    total = max(0, int(seconds or 0))
+    if total < 60:
+        return f"{total}秒"
+    hours, rem = divmod(total, 3600)
+    mins, secs = divmod(rem, 60)
+    if hours > 0:
+        if mins == 0 and secs == 0:
+            return f"{hours}小时"
+        if secs == 0:
+            return f"{hours}小时{mins}分钟"
+        return f"{hours}小时{mins}分{secs}秒"
+    if secs == 0:
+        return f"{mins}分钟"
+    return f"{mins}分{secs}秒"
+
+
 def create_footer():
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     return {

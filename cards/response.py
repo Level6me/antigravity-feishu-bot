@@ -6,7 +6,7 @@ from datetime import datetime
 from utils import get_context_usage_stats
 from utils.quota import is_quota_error
 
-from cards.common import create_footer, sanitize_feishu_markdown
+from cards.common import create_footer, format_elapsed_duration, sanitize_feishu_markdown
 
 # 飞书卡片/消息体有 ~30KB 上限，markdown 字段预留安全余量
 MAX_MARKDOWN_CHARS = 25000
@@ -285,9 +285,7 @@ def build_budget_pause_card(
     else:
         planned_steps = planned_steps[:MAX_PLANNED_STEPS]
 
-    mins = elapsed_seconds // 60
-    secs = elapsed_seconds % 60
-    time_str = f"{mins}分{secs}秒" if mins > 0 else f"{secs}秒"
+    time_str = format_elapsed_duration(elapsed_seconds)
 
     short_q = (user_text or "").strip().replace("\n", " ")
     if len(short_q) > 120:

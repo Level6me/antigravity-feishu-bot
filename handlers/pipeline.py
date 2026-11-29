@@ -1089,6 +1089,14 @@ async def _process_single_task(chat_id, task):
         log.error(f"[Pipeline] execute_antigravity raised for chat {chat_id}: {e}")
         is_error = True
 
+    # Restore configured baseline model on session_data after the turn finishes so post-turn
+    # saves (e.g. pause/done reaction cleanup) never persist an ephemeral adaptive tier to DB.
+    if adaptive_tier and session_data.get("base_model"):
+        session_data["model"] = session_data["base_model"]
+        session_data["reasoning_effort"] = infer_effort_from_model(
+            session_data["base_model"], session_data.get("reasoning_effort", "medium")
+        )
+
     # Update HMDM Markov dialog state post-turn
     try:
         from math_decision_model import math_decision_engine

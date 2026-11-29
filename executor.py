@@ -779,7 +779,9 @@ _STREAM_GUARD_RISK_RE = re.compile(
 )
 
 
-_RE_CARD_TIMER_TICK = re.compile(r'\d+\s*(?:秒|分\d*秒|s\b)')
+_RE_CARD_TIMER_TICK = re.compile(
+    r'(?:\d+\s*小时(?:\d+\s*分钟?)?(?:\d+\s*秒)?|\d+\s*分钟(?:\d+\s*秒)?|\d+\s*分\d+\s*秒|\d+\s*(?:秒|s\b))'
+)
 _RE_CARD_THINK_ROTATION = re.compile(r'\*\(\s*(?:🧠|🔍|⚙️|💡|🚀)[^)]*?\)\*')
 
 
@@ -1105,22 +1107,55 @@ async def execute_antigravity(
 ):
     loop = asyncio.get_running_loop()
     target_transcript_path = None
-    _session_baseline_snap = copy.deepcopy(session_data) if isinstance(session_data, dict) else {}
+    _raw_db_baseline = getattr(session_data, "_db_baseline", None)
+    _session_baseline_snap = (
+        copy.deepcopy(_raw_db_baseline)
+        if isinstance(_raw_db_baseline, dict)
+        else (copy.deepcopy(session_data) if isinstance(session_data, dict) else {})
+    )
+    _turn_executed_model = session_data.get("model", "Default") if isinstance(session_data, dict) else "Default"
+    _turn_executed_effort = session_data.get("reasoning_effort", "medium") if isinstance(session_data, dict) else "medium"
+    _adaptive_ephemeral_active = bool(
+        isinstance(session_data, dict)
+        and session_data.get("typesafe_adaptive_tier")
+        and session_data.get("base_model")
+        and _turn_executed_model != session_data.get("base_model")
+    )
 
     async def _persist_session(timeout_sec: float = 2.0):
         """Persist session_data using atomic 3-way merge in production while preserving unit-test save_session_async mocks.
         Never persist isolated ephemeral sessions (e.g. cron tasks) into the user's primary chat_sessions record!
+        Also never overwrite the user's persisted base model with an ephemeral per-turn adaptive model!
         """
         if isinstance(session_data, dict) and session_data.get("_isolated_pool_key"):
             return
-        if getattr(save_session_async, "__module__", "") == "database":
-            from database import merge_and_save_session_async
-            await asyncio.wait_for(
-                merge_and_save_session_async(chat_id, session_data, baseline=_session_baseline_snap),
-                timeout=timeout_sec,
-            )
-        else:
-            await asyncio.wait_for(save_session_async(chat_id, session_data), timeout=timeout_sec)
+        restore_ephemeral = False
+        if _adaptive_ephemeral_active and isinstance(session_data, dict):
+            restore_ephemeral = True
+            _cur_base_model = _session_baseline_snap.get("model") or session_data.get("base_model")
+            if _cur_base_model is not None:
+                session_data["model"] = _cur_base_model
+            if "reasoning_effort" in _session_baseline_snap:
+                session_data["reasoning_effort"] = _session_baseline_snap["reasoning_effort"]
+            else:
+                session_data.pop("reasoning_effort", None)
+            if "base_model" not in _session_baseline_snap and session_data.get("base_model") == _cur_base_model:
+                session_data.pop("base_model", None)
+        try:
+            if getattr(save_session_async, "__module__", "") == "database":
+                from database import merge_and_save_session_async
+                await asyncio.wait_for(
+                    merge_and_save_session_async(chat_id, session_data, baseline=_session_baseline_snap),
+                    timeout=timeout_sec,
+                )
+            else:
+                await asyncio.wait_for(save_session_async(chat_id, session_data), timeout=timeout_sec)
+        finally:
+            if restore_ephemeral and _adaptive_ephemeral_active and isinstance(session_data, dict):
+                if not session_data.get("base_model") and session_data.get("model"):
+                    session_data["base_model"] = session_data["model"]
+                session_data["model"] = _turn_executed_model
+                session_data["reasoning_effort"] = _turn_executed_effort
 
     # Daily execution limit for non-admin chats.
     if not allow_execution(chat_id):
@@ -1217,7 +1252,7 @@ async def execute_antigravity(
     safety_retry_used = 0
 
     async def _run_single_attempt(attempt):
-        nonlocal bot_reply_msg_id, target_transcript_path, task_start_time, task_max_progress_pct, task_planned_steps, task_plan_idx, task_completed_tool_steps, task_explicit_plan_locked, infra_retry_used, budget_retry_used, empty_nudge_used, safety_retry_used
+        nonlocal bot_reply_msg_id, target_transcript_path, task_start_time, task_max_progress_pct, task_planned_steps, task_plan_idx, task_completed_tool_steps, task_explicit_plan_locked, infra_retry_used, budget_retry_used, empty_nudge_used, safety_retry_used, _turn_executed_model, _turn_executed_effort, _adaptive_ephemeral_active
         logs_dir = os.path.abspath(os.path.join(BASE_DIR, "logs"))
         os.makedirs(logs_dir, exist_ok=True)
         log_file_path = os.path.join(logs_dir, f"agy_log_{uuid.uuid4().hex}.txt")
@@ -2296,9 +2331,10 @@ async def execute_antigravity(
                 # 统一遵循“首次超预算/停滞立即截停并携记忆胶囊自动重试一遍(Attempt 2)；若再次超预算则截停并推送『▶️ 继续执行』按钮进度卡片”
                 effective_turn_budget_seconds = max_turn_seconds + extended_bonus
                 if attempt_elapsed_seconds >= effective_turn_budget_seconds and not is_worker_active:
+                    from cards.common import format_elapsed_duration
                     budget_intercepted = True
                     budget_exceeded_reason = (
-                        f"单轮执行耗时达到范围预算上限 ({attempt_elapsed_seconds}s / {effective_turn_budget_seconds}s, "
+                        f"单轮执行耗时达到范围预算上限 ({format_elapsed_duration(attempt_elapsed_seconds)} / {format_elapsed_duration(effective_turn_budget_seconds)}, "
                         f"范围: {scope_info.get('scope_label') or scope_info.get('scope', 'modify')})"
                     )
                     log.warning(f"[BudgetWatchdog] Time budget exceeded on attempt {attempt} for chat {chat_id}: {budget_exceeded_reason}")
@@ -2311,9 +2347,10 @@ async def execute_antigravity(
                         worker_desc = f" [{', '.join(active_worker_list[:3])}]" if active_worker_list else ""
                         log.info(f"[Executor] No event for {stall_seconds}s but workers active ({active_worker_reason}{worker_desc}), extending wait")
                     else:
+                        from cards.common import format_elapsed_duration
                         log.error(f"[Executor] Process stalled for chat {chat_id} (stall={stall_seconds}s, vitality={vitality_state.ewma_vitality:.4f}, limit={effective_stall_timeout}s), closing session...")
                         budget_intercepted = True
-                        budget_exceeded_reason = f"任务执行连续 {stall_seconds}s 无有效进展响应（触发停滞保护）"
+                        budget_exceeded_reason = f"任务执行连续 {format_elapsed_duration(stall_seconds)} 无有效进展响应（触发停滞保护）"
                         await sess.close()
                         break
 
@@ -2324,7 +2361,7 @@ async def execute_antigravity(
                     session_data["last_execution_error"] = True
                     timeout_card = CardBuilder.build_ai_response(
                         stderr_text,
-                        current_model=session_data.get("model", "Default"),
+                        current_model=_turn_executed_model,
                         current_project=session_data.get("project", "默认"),
                         is_error=True,
                         session_data=session_data,
@@ -2661,7 +2698,7 @@ async def execute_antigravity(
                     partial_reply=partial_clean,
                     elapsed_seconds=elapsed_s,
                     scope_label=scope_info.get("scope_label", ""),
-                    current_model=session_data.get("model", "Default"),
+                    current_model=_turn_executed_model,
                     current_project=proj_dir,
                     current_step_idx=current_plan_idx,
                     min_pct=task_max_progress_pct,
@@ -2878,6 +2915,9 @@ async def execute_antigravity(
                             session_data["model"] = fb_model
                             session_data["base_model"] = fb_model
                             session_data["reasoning_effort"] = fb_effort
+                            _turn_executed_model = fb_model
+                            _turn_executed_effort = fb_effort
+                            _adaptive_ephemeral_active = False
                             session_data["_was_capacity_fallback_retry"] = True
                             session_data["_capacity_fallback_notice"] = (
                                 f"⚡ 检测到原模型 `{err_model}` 服务端 503 算力不足，"
@@ -3415,7 +3455,7 @@ async def execute_antigravity(
             final_card = CardBuilder.build_ai_response(
                 reply_text,
                 choice_card_data=choice_card_data,
-                current_model=session_data.get('model', 'Default'),
+                current_model=_turn_executed_model,
                 current_project=session_data.get('project', '默认'),
                 is_error=is_error,
                 is_streaming=False,

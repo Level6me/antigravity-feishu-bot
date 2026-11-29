@@ -4,7 +4,7 @@ import os
 import re
 from datetime import datetime
 
-from cards.common import create_footer, sanitize_feishu_markdown
+from cards.common import create_footer, format_elapsed_duration, sanitize_feishu_markdown
 
 def _guess_intent(text):
     if not text:
@@ -38,7 +38,7 @@ def _get_dynamic_think_text(base_text, think_seconds):
     ]
     # Rotate phrase every 4 seconds for calmer visual cadence aligned with quiet patch interval
     idx = (think_seconds // 4) % len(phrases)
-    return f"{base_text}\n\n*( {phrases[idx]} 已耗时 {think_seconds}s )*"
+    return f"{base_text}\n\n*( {phrases[idx]} 已耗时 {format_elapsed_duration(think_seconds)} )*"
 
 
 def build_typing_indicator(downloaded_file_name=None, download_success=True, user_text="", think_seconds=0, is_voice=False):
@@ -478,7 +478,7 @@ def _build_visual_progress_bar(
     if tool_count > 0:
         parts.append(f"已调用 {tool_count} 次工具")
     if think_seconds > 0:
-        parts.append(f"耗时 {think_seconds}s")
+        parts.append(f"耗时 {format_elapsed_duration(think_seconds)}")
     return " · ".join(parts)
 
 
@@ -662,7 +662,7 @@ def build_tool_indicator(
         )
     action_disp = clean_action_text(tool_action) if tool_action else ""
     
-    time_hint = f"已运行 {think_seconds}s" if think_seconds > 0 else "请稍候..."
+    time_hint = f"已运行 {format_elapsed_duration(think_seconds)}" if think_seconds > 0 else "请稍候..."
     
     # 智能进程诊断状态横幅
     diag_banner = ""
@@ -774,7 +774,7 @@ def build_streaming_indicator(
     if len(header_title) > 28:
         header_title = header_title[:25] + "..."
     
-    status_bar = f"*( 📊 `■■■■■■■■■■` **100%** | ⏱️ 已耗时 {think_seconds}s"
+    status_bar = f"*( 📊 `■■■■■■■■■■` **100%** | ⏱️ 已耗时 {format_elapsed_duration(think_seconds)}"
     if total_planned_steps > 0:
         status_bar += f" | ✅ 全套 {total_planned_steps} 个规划阶段已完成"
     elif completed_steps_count > 0:
@@ -809,7 +809,8 @@ def build_streaming_indicator(
 
 
 def build_stall_warning_card(user_prompt, think_seconds, stall_seconds):
-    wait_time_desc = f"{stall_seconds // 60} 分钟" if stall_seconds >= 60 else f"{stall_seconds} 秒"
+    wait_time_desc = format_elapsed_duration(stall_seconds)
+    run_time_desc = format_elapsed_duration(think_seconds)
     return {
         "config": {"wide_screen_mode": True},
         "header": {
@@ -819,7 +820,7 @@ def build_stall_warning_card(user_prompt, think_seconds, stall_seconds):
         "elements": [
             {
                 "tag": "markdown",
-                "content": f"模型已持续运行 **{think_seconds} 秒**（当前静默等待已达 **{wait_time_desc}**）。\n\n*模型 API 正在云端进行深度推理、复杂任务规划或多工具检索，后台守护机制正常工作中，已为您自动延长等待时间。*"
+                "content": f"模型已持续运行 **{run_time_desc}**（当前静默等待已达 **{wait_time_desc}**）。\n\n*模型 API 正在云端进行深度推理、复杂任务规划或多工具检索，后台守护机制正常工作中，已为您自动延长等待时间。*"
             },
             {
                 "tag": "action",
@@ -854,7 +855,7 @@ def build_stall_error_card(user_prompt, think_seconds, stall_seconds):
         "elements": [
             {
                 "tag": "markdown",
-                "content": f"任务已连续 **{stall_seconds // 60} 分钟** 无任何 Token、CPU 计算或日志写入，已判定为卡死并自动终止。\n\n**建议操作选项**："
+                "content": f"任务已连续 **{format_elapsed_duration(stall_seconds)}** 无任何 Token、CPU 计算或日志写入，已判定为卡死并自动终止。\n\n**建议操作选项**："
             },
             {
                 "tag": "action",
