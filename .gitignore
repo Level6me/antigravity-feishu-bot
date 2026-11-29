@@ -55,7 +55,6 @@ GiteeClient/
 *.err
 *.out
 *.txt
-!requirements-voice.txt
 github_deploy_key*
 
 # Whitelist docs images

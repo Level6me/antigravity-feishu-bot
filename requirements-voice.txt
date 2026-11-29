@@ -1,2 +1,0 @@
-# Optional local quantized ASR engine. Model weights are fetched on first use.
-faster-whisper>=1.1.0

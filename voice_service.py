@@ -5,20 +5,15 @@ import uuid
 import tempfile
 import asyncio
 import subprocess
-import io
-import wave
-import threading
 from typing import Optional, Tuple
 
 import edge_tts
 from config import TTS_VOICE, ENABLE_VOICE_REPLY
 from logger import log
-from lark_client import upload_file_sdk, upload_file_bytes_sdk, reply_voice_sdk, send_voice_to_chat_sdk
+from lark_client import upload_file_sdk, reply_voice_sdk, send_voice_to_chat_sdk
 
 # Serialize TTS + ffmpeg conversion to prevent CPU saturation on Raspberry Pi / edge nodes
 _TTS_SEMAPHORE = asyncio.Semaphore(1)
-_WHISPER_MODEL = None
-_WHISPER_MODEL_LOCK = threading.Lock()
 
 
 def clean_text_for_speech(text: str, max_chars: int = 180) -> str:
@@ -225,88 +220,22 @@ async def text_to_opus(text: str, voice: Optional[str] = None) -> Tuple[Optional
                 pass
 
 
-async def text_to_opus_bytes(text: str, voice: Optional[str] = None) -> Tuple[Optional[bytes], int]:
-    """Synthesize and encode directly through memory pipes for Feishu upload."""
-    clean_text = clean_text_for_speech(text)
-    if not clean_text:
-        return None, 0
-    voice = voice or TTS_VOICE or "zh-CN-XiaoxiaoNeural"
-    communicate = edge_tts.Communicate(clean_text, voice)
-    if not hasattr(communicate, "stream"):
-        return None, 0
-
-    ff_proc = None
-    try:
-        async with _TTS_SEMAPHORE:
-            ff_proc = await asyncio.create_subprocess_exec(
-                "ffmpeg", "-y", "-f", "mp3", "-i", "pipe:0",
-                "-c:a", "libopus", "-b:a", "32k", "-vbr", "on",
-                "-f", "opus", "pipe:1",
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout_task = asyncio.create_task(ff_proc.stdout.read())
-            stderr_task = asyncio.create_task(ff_proc.stderr.read())
-
-            async def _feed():
-                async for chunk in communicate.stream():
-                    if isinstance(chunk, dict) and chunk.get("type") == "audio" and chunk.get("data"):
-                        ff_proc.stdin.write(chunk["data"])
-                        await ff_proc.stdin.drain()
-                ff_proc.stdin.close()
-                await ff_proc.stdin.wait_closed()
-                await ff_proc.wait()
-
-            await asyncio.wait_for(_feed(), timeout=35.0)
-            opus_data, stderr_raw = await asyncio.gather(stdout_task, stderr_task)
-            if ff_proc.returncode != 0 or not opus_data:
-                log.warning(f"[VoiceService] In-memory ffmpeg conversion failed: {stderr_raw[-400:]!r}")
-                return None, 0
-            stderr_text = stderr_raw.decode("utf-8", errors="ignore")
-            matches = re.findall(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", stderr_text)
-            duration_ms = 0
-            if matches:
-                h, m, sec = matches[-1]
-                duration_ms = int((int(h) * 3600 + int(m) * 60 + float(sec)) * 1000)
-            if duration_ms <= 0:
-                duration_ms = max(1000, int(len(opus_data) / 4000 * 1000))
-            return opus_data, max(1000, duration_ms)
-    except Exception as e:
-        log.warning(f"[VoiceService] In-memory TTS failed: {e}")
-        return None, 0
-    finally:
-        if ff_proc is not None and ff_proc.returncode is None:
-            try:
-                ff_proc.kill()
-                await ff_proc.wait()
-            except Exception:
-                pass
-
-
 async def send_native_voice_reply(message_id: str, chat_id: str, text: str, api_client=None) -> bool:
     """Generates voice for `text` and delivers it to Feishu as a native audio voice message."""
     if not ENABLE_VOICE_REPLY:
         log.info("[VoiceService] Native voice reply is disabled in config")
         return False
 
-    opus_data, duration_ms = await text_to_opus_bytes(text)
-    opus_path = None
-    if not opus_data or duration_ms <= 0:
-        # Compatibility fallback for edge-tts implementations without stream().
-        opus_path, duration_ms = await text_to_opus(text)
-        if not opus_path or duration_ms <= 0:
-            return False
+    opus_path, duration_ms = await text_to_opus(text)
+    if not opus_path or duration_ms <= 0:
+        return False
 
     loop = asyncio.get_running_loop()
     try:
         # Step 1: Upload OPUS file to Lark via Lark OpenAPI
         file_key = await loop.run_in_executor(
             None,
-            lambda: (
-                upload_file_bytes_sdk(opus_data, "reply.opus", file_type="opus", duration_ms=duration_ms)
-                if opus_data else upload_file_sdk(opus_path, file_type="opus", duration_ms=duration_ms)
-            )
+            lambda: upload_file_sdk(opus_path, file_type="opus", duration_ms=duration_ms)
         )
         if not file_key:
             log.error("[VoiceService] Failed to upload opus file to Feishu")
@@ -336,8 +265,7 @@ async def send_native_voice_reply(message_id: str, chat_id: str, text: str, api_
         log.error(f"[VoiceService] send_native_voice_reply error: {e}")
         return False
     finally:
-        opus_data = None
-        if opus_path and os.path.exists(opus_path):
+        if os.path.exists(opus_path):
             try:
                 os.remove(opus_path)
             except Exception:
@@ -345,56 +273,37 @@ async def send_native_voice_reply(message_id: str, chat_id: str, text: str, api_
 
 
 def transcribe_audio_file(audio_path: str) -> str:
-    """Prefer local INT8 faster-whisper; fall back to Google speech recognition if unavailable."""
+    """Transcribes an audio file (ogg, opus, mp3, wav) into Chinese text using speech_recognition."""
     if not audio_path or not os.path.exists(audio_path):
         return ""
+
+    temp_dir = tempfile.gettempdir()
+    file_id = uuid.uuid4().hex[:10]
+    wav_path = os.path.join(temp_dir, f"asr_{file_id}.wav")
+
     try:
-        # Decode to mono 16kHz PCM in memory; avoid an intermediate WAV on disk.
+        # Convert to 16kHz mono WAV
         res = subprocess.run(
-            ["ffmpeg", "-v", "error", "-i", audio_path, "-f", "s16le", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", "pipe:1"],
-            capture_output=True, timeout=20,
+            ['ffmpeg', '-y', '-i', audio_path, '-ar', '16000', '-ac', '1', wav_path],
+            capture_output=True, text=True, timeout=10
         )
-        if res.returncode != 0 or not res.stdout:
-            log.error(f"[VoiceService] ASR ffmpeg conversion failed: {res.stderr.decode('utf-8', errors='ignore')}")
+        if res.returncode != 0 or not os.path.exists(wav_path):
+            log.error(f"[VoiceService] ASR ffmpeg conversion failed: {res.stderr}")
             return ""
 
-        try:
-            import numpy as np
-            from faster_whisper import WhisperModel
-            global _WHISPER_MODEL, _WHISPER_MODEL_LOCK
-            if _WHISPER_MODEL is None:
-                model_name = os.environ.get("FASTER_WHISPER_MODEL", "base")
-                with _WHISPER_MODEL_LOCK:
-                    if _WHISPER_MODEL is None:
-                        _WHISPER_MODEL = WhisperModel(
-                            model_name,
-                            device=os.environ.get("FASTER_WHISPER_DEVICE", "cpu"),
-                            compute_type=os.environ.get("FASTER_WHISPER_COMPUTE_TYPE", "int8"),
-                        )
-            audio = np.frombuffer(res.stdout, dtype=np.int16).astype(np.float32) / 32768.0
-            with _WHISPER_MODEL_LOCK:
-                segments, _ = _WHISPER_MODEL.transcribe(audio, language="zh", beam_size=1, vad_filter=True)
-                text = "".join(segment.text for segment in segments).strip()
-            if text:
-                return text
-        except ImportError:
-            log.info("[VoiceService] faster-whisper unavailable; using Google ASR fallback")
-        except Exception as whisper_err:
-            log.warning(f"[VoiceService] Local faster-whisper failed; using Google ASR fallback: {whisper_err}")
-
         import speech_recognition as sr
-        wav_buffer = io.BytesIO()
-        with wave.open(wav_buffer, "wb") as wav_file:
-            wav_file.setnchannels(1)
-            wav_file.setsampwidth(2)
-            wav_file.setframerate(16000)
-            wav_file.writeframes(res.stdout)
-        wav_buffer.seek(0)
-        recognizer = sr.Recognizer()
-        with sr.AudioFile(wav_buffer) as source:
-            audio_data = recognizer.record(source)
-        text = recognizer.recognize_google(audio_data, language="zh-CN")
+        r = sr.Recognizer()
+        with sr.AudioFile(wav_path) as source:
+            audio_data = r.record(source)
+
+        text = r.recognize_google(audio_data, language='zh-CN')
         return text.strip() if text else ""
     except Exception as e:
         log.error(f"[VoiceService] ASR transcription error: {e}")
         return ""
+    finally:
+        if os.path.exists(wav_path):
+            try:
+                os.remove(wav_path)
+            except Exception:
+                pass

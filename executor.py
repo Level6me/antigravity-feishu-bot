@@ -2450,7 +2450,7 @@ async def execute_antigravity(
                 effective_patch_interval = (
                     desired_patch_interval
                     if structural_sig != prev_structural_sig
-                    else max(desired_patch_interval, 5.0)
+                    else max(desired_patch_interval, 3.0)
                 )
                 now_patch_ts = time.time()
                 if (card_sig != last_patched_card_sig) and (now_patch_ts - last_patch_time >= effective_patch_interval):
@@ -3421,8 +3421,6 @@ async def execute_antigravity(
                 is_streaming=False,
                 session_data=session_data,
                 is_quota=is_quota_exhausted,
-                completed_steps=completed_tool_steps,
-                think_seconds=max(0, int(time.time() - task_start_time)),
             )
             async def _send_full_text_fallback(label: str):
                 fallback_text = reply_text if reply_text else "(AI 回复卡片发送失败，请查看工作区获取完整内容)"

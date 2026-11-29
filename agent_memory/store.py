@@ -190,32 +190,6 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         );
         """
     )
-    # Older SQLite builds may lack the trigram tokenizer; keep the legacy index usable.
-    try:
-        conn.execute(
-            """
-            CREATE VIRTUAL TABLE IF NOT EXISTS episodic_fts_trigram USING fts5(
-                user_request, reply_digest, files_changed, dead_ends,
-                project_slug UNINDEXED, conv_id UNINDEXED, turn_id UNINDEXED,
-                tokenize='trigram'
-            )
-            """
-        )
-        conn.execute(
-            """
-            INSERT INTO episodic_fts_trigram
-                (user_request, reply_digest, files_changed, dead_ends, project_slug, conv_id, turn_id)
-            SELECT e.user_request, e.reply_digest, e.files_changed, e.dead_ends,
-                   e.project_slug, e.conv_id, CAST(e.id AS TEXT)
-            FROM episodic_turns e
-            WHERE NOT EXISTS (
-                SELECT 1 FROM episodic_fts_trigram t WHERE CAST(t.turn_id AS INTEGER) = e.id
-            )
-            """
-        )
-    except sqlite3.OperationalError as e:
-        if "trigram" not in str(e).lower():
-            raise
     conn.commit()
 
 
@@ -944,18 +918,6 @@ def record_episodic_turn(
                     str(turn_id),
                 ),
             )
-            try:
-                conn.execute(
-                    """
-                    INSERT INTO episodic_fts_trigram
-                    (user_request, reply_digest, files_changed, dead_ends, project_slug, conv_id, turn_id)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (clean_req[:1000], digest_text, files_str, dead_ends_str, slug, conv_id or "", str(turn_id)),
-                )
-            except sqlite3.OperationalError as e:
-                if "trigram" not in str(e).lower() and "no such table" not in str(e).lower():
-                    raise
         elif step_index and int(step_index) > 0:
             conn.execute(
                 "UPDATE episodic_turns SET step_index = ? WHERE turn_hash = ? AND step_index = 0",
@@ -1123,47 +1085,10 @@ def search_episodic_memory(
     results: List[Dict[str, Any]] = []
     seen_ids = set()
     try:
-        # 1. Prefer trigram FTS for CJK substring matching; tokens shorter than
-        # three characters remain on the legacy index / bounded scorer path.
+        # 1. Try FTS5 MATCH with OR query
         fts_expr = " OR ".join(f'"{t}"' for t in tokens[:8])
-        trigram_tokens = [t for t in tokens if len(t) >= 3]
         try:
-            if trigram_tokens:
-                trigram_expr = " OR ".join(f'"{t}"' for t in trigram_tokens[:8])
-                scope_sql = "" if cross_project else " AND e.project_slug = ?"
-                params = (trigram_expr, limit) if cross_project else (trigram_expr, slug, limit)
-                try:
-                    rows = conn.execute(
-                        f"""
-                        SELECT e.id, e.project_slug, e.conv_id, e.step_index, e.user_request,
-                               e.scope, e.outcome, e.reply_digest, e.files_changed, e.dead_ends, e.created_at
-                        FROM episodic_fts_trigram f
-                        JOIN episodic_turns e ON CAST(f.turn_id AS INTEGER) = e.id
-                        WHERE episodic_fts_trigram MATCH ?{scope_sql}
-                        ORDER BY rank LIMIT ?
-                        """,
-                        params,
-                    ).fetchall()
-                except Exception:
-                    rows = []
-                if not rows:
-                    if cross_project:
-                        rows = conn.execute(
-                            """SELECT e.id, e.project_slug, e.conv_id, e.step_index, e.user_request,
-                                      e.scope, e.outcome, e.reply_digest, e.files_changed, e.dead_ends, e.created_at
-                               FROM episodic_fts f JOIN episodic_turns e ON CAST(f.turn_id AS INTEGER) = e.id
-                               WHERE episodic_fts MATCH ? ORDER BY rank LIMIT ?""",
-                            (fts_expr, limit),
-                        ).fetchall()
-                    else:
-                        rows = conn.execute(
-                            """SELECT e.id, e.project_slug, e.conv_id, e.step_index, e.user_request,
-                                      e.scope, e.outcome, e.reply_digest, e.files_changed, e.dead_ends, e.created_at
-                               FROM episodic_fts f JOIN episodic_turns e ON CAST(f.turn_id AS INTEGER) = e.id
-                               WHERE episodic_fts MATCH ? AND e.project_slug = ? ORDER BY rank LIMIT ?""",
-                            (fts_expr, slug, limit),
-                        ).fetchall()
-            elif cross_project:
+            if cross_project:
                 rows = conn.execute(
                     """
                     SELECT e.id, e.project_slug, e.conv_id, e.step_index, e.user_request,

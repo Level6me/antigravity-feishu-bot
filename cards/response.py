@@ -25,39 +25,6 @@ def build_ai_response(
     think_seconds=0,
 ):
     elements = []
-
-    # Keep completed tool activity available on the final card without making
-    # the default view longer. Card JSON 2.0 renders this panel collapsed.
-    completed_steps = [str(step).strip() for step in (completed_steps or []) if str(step).strip()]
-    if completed_steps:
-        from cards.indicators import _collapse_consecutive_steps, format_step_item
-
-        collapsed = _collapse_consecutive_steps(completed_steps)
-        step_lines = []
-        for label, count in collapsed[:80]:
-            line = format_step_item(label, is_completed=True, max_len=180)
-            if count > 1:
-                line += f" `(×{count})`"
-            step_lines.append(f"- {line}")
-        if len(collapsed) > 80:
-            step_lines.append(f"- 其余 {len(collapsed) - 80} 类操作已省略")
-        elapsed = max(0, int(think_seconds or 0))
-        elapsed_label = f" · 耗时 {elapsed // 60}分{elapsed % 60}秒" if elapsed >= 60 else f" · 耗时 {elapsed}秒"
-        elements.append({
-            "tag": "collapsible_panel",
-            "expanded": False,
-            "header": {
-                "title": {
-                    "tag": "plain_text",
-                    "content": f"🛠️ 已完成 {len(completed_steps)} 步操作{elapsed_label}",
-                },
-                "width": "fill",
-            },
-            "elements": [{
-                "tag": "markdown",
-                "content": sanitize_feishu_markdown("\n".join(step_lines)),
-            }],
-        })
     
     # 1. Main Text
     if reply_text:
@@ -481,3 +448,4 @@ def build_budget_pause_card(
         },
         "elements": elements,
     }
+
