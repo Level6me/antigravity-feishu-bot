@@ -853,61 +853,66 @@ class PassportServer:
             "text": spoken_text
         })
 
-        temp_dir = tempfile.gettempdir()
-        ts = int(time.time() * 1000)
-        mp3_path = os.path.join(temp_dir, f"tts_pass_{ts}.mp3")
-        pcm_path = os.path.join(temp_dir, f"tts_pass_{ts}.pcm")
-        
         self.tts_interrupted[ws] = False
+        proc = None
         try:
             communicate = edge_tts.Communicate(spoken_text, "zh-CN-XiaoxiaoNeural")
-            await asyncio.wait_for(communicate.save(mp3_path), timeout=25.0)
-            
-            if os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 0:
-                cmd = [
-                    "ffmpeg", "-y", "-i", mp3_path,
-                    "-f", "s16le", "-acodec", "pcm_s16le",
-                    "-ac", "1", "-ar", "16000", pcm_path
-                ]
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL
-                )
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=20.0)
-                except asyncio.TimeoutError:
-                    try:
-                        proc.kill()
-                        await asyncio.wait_for(proc.wait(), timeout=2.0)
-                    except Exception:
-                        pass
-                    raise
+            if not hasattr(communicate, "stream"):
+                raise RuntimeError("当前 edge-tts 不支持流式音频输出")
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-v", "error", "-f", "mp3", "-i", "pipe:0",
+                "-f", "s16le", "-acodec", "pcm_s16le", "-ac", "1", "-ar", "16000", "pipe:1",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
 
-                if os.path.exists(pcm_path) and os.path.getsize(pcm_path) > 0:
-                    with open(pcm_path, "rb") as f:
-                        pcm_data = f.read()
-                    chunk_size = 1920
-                    for i in range(0, len(pcm_data), chunk_size):
+            async def _feed_mp3():
+                async for part in communicate.stream():
+                    if isinstance(part, dict) and part.get("type") == "audio" and part.get("data"):
+                        proc.stdin.write(part["data"])
+                        await proc.stdin.drain()
+                proc.stdin.close()
+                await proc.stdin.wait_closed()
+                await proc.wait()
+
+            async def _send_pcm():
+                pending = bytearray()
+                while True:
+                    data = await proc.stdout.read(8192)
+                    if not data:
+                        break
+                    pending.extend(data)
+                    while len(pending) >= 1920:
+                        chunk = bytes(pending[:1920])
+                        del pending[:1920]
                         if self.tts_interrupted.get(ws, False):
-                            log.info("[PassportBridge] TTS 音频推流已被硬件端打断截断")
-                            break
-                        chunk = pcm_data[i:i+chunk_size]
+                            continue
                         await ws.send_bytes(chunk)
                         await asyncio.sleep(0.055)
+                if pending and not self.tts_interrupted.get(ws, False):
+                    await ws.send_bytes(bytes(pending))
+
+            stderr_task = asyncio.create_task(proc.stderr.read())
+            await asyncio.wait_for(asyncio.gather(_feed_mp3(), _send_pcm()), timeout=40.0)
+            stderr_data = await stderr_task
+            if proc.returncode != 0:
+                raise RuntimeError(stderr_data.decode("utf-8", errors="ignore")[-400:])
+            if self.tts_interrupted.get(ws, False):
+                log.info("[PassportBridge] TTS 音频推流已被硬件端打断截断")
 
             if not self.tts_interrupted.get(ws, False):
                 await self.send_json(ws, {"type": "ai_speech_end"})
         except Exception as e:
             log.error(f"[PassportBridge] TTS 合成推流失败: {e}")
         finally:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
             self.tts_interrupted.pop(ws, None)
-            for p in (mp3_path, pcm_path):
-                if os.path.exists(p):
-                    try:
-                        os.remove(p)
-                    except Exception:
-                        pass
             # 延时后切回看板
             await asyncio.sleep(2)
             await self.broadcast_ai_state("idle", "")

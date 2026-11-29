@@ -124,6 +124,11 @@ def _convert_element_v1_to_v2(el: dict, stream_state: dict) -> list:
             stream_state["tagged"] = True
         return [new_md]
 
+    if tag == "plain_text":
+        copied = dict(el)
+        copied["tag"] = "plain_text"
+        return [copied]
+
     if tag == "hr":
         return [{"tag": "hr"}]
 

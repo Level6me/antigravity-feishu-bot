@@ -4,6 +4,7 @@ import os
 import time
 import asyncio
 import weakref
+import io
 import httpx
 import lark_oapi as lark
 from lark_oapi.api.im.v1 import (
@@ -23,6 +24,24 @@ from utils import with_retry, NonRetryableError
 def _compact_json(payload) -> str:
     """Compact UTF-8 JSON serializer (eliminates 6-byte \\uXXXX CJK escaping & whitespace, ~45% smaller cards)."""
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def _cardkit_v2_payload(card_content):
+    """Normalize every newly sent interactive card to Card JSON 2.0."""
+    if not isinstance(card_content, dict) or card_content.get("schema") == "2.0":
+        return card_content
+    from cards.common import convert_card_v1_to_v2
+    return convert_card_v1_to_v2(card_content, stream_element_id="", streaming_mode=False)
+
+
+def _register_v2_message(message_id):
+    if not message_id:
+        return
+    try:
+        import app_state
+        app_state.register_v2_card_message(message_id)
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -560,6 +579,7 @@ def send_reply_sdk(message_id, reply_text):
 
 @with_retry(max_retries=1)
 def send_interactive_card_sdk(message_id, card_content):
+    card_content = _cardkit_v2_payload(card_content)
     req = ReplyMessageRequest.builder() \
         .message_id(message_id) \
         .request_body(ReplyMessageRequestBody.builder() \
@@ -572,7 +592,10 @@ def send_interactive_card_sdk(message_id, card_content):
         log.error(f"[send_interactive_card_sdk] Failed: {resp.msg}")
         return None
     try:
-        return json.loads(resp.raw.content).get("data", {}).get("message_id")
+        new_message_id = json.loads(resp.raw.content).get("data", {}).get("message_id")
+        if card_content.get("schema") == "2.0":
+            _register_v2_message(new_message_id)
+        return new_message_id
     except Exception as e:
         log.warning(f"[send_interactive_card_sdk] Failed to parse response message_id: {e}")
         return None
@@ -661,6 +684,7 @@ def download_message_resource_sdk(message_id, file_key, resource_type, output_pa
 @with_retry(max_retries=1)
 def send_card_to_chat_sdk(chat_id, card_content):
     """Send an interactive card as a NEW message to a chat (not a reply)."""
+    card_content = _cardkit_v2_payload(card_content)
     req = CreateMessageRequest.builder() \
         .receive_id_type("chat_id") \
         .request_body(CreateMessageRequestBody.builder()
@@ -673,6 +697,11 @@ def send_card_to_chat_sdk(chat_id, card_content):
     if resp.code != 0:
         log.error(f"[send_card_to_chat_sdk] Failed: {resp.msg}")
         return False
+    if card_content.get("schema") == "2.0":
+        try:
+            _register_v2_message(json.loads(resp.raw.content).get("data", {}).get("message_id"))
+        except Exception:
+            pass
     return True
 
 
@@ -759,7 +788,6 @@ def upload_file_sdk(file_path, file_type=None, duration_ms=None):
     if not os.path.exists(file_path):
         log.error(f"[upload_file_sdk] File not found: {file_path}")
         return None
-
     if not file_type:
         ext = os.path.splitext(file_path)[1].lower()
         ext_map = {
@@ -791,6 +819,29 @@ def upload_file_sdk(file_path, file_type=None, duration_ms=None):
     except Exception as e:
         log.error(f"[upload_file_sdk] Error: {e}")
         return None
+
+
+@with_retry(max_retries=2)
+def upload_file_bytes_sdk(file_bytes, file_name, file_type="opus", duration_ms=None):
+    """Upload an in-memory file payload without creating a temporary file."""
+    if not file_bytes:
+        return None
+    try:
+        stream = io.BytesIO(file_bytes)
+        builder = CreateFileRequestBody.builder() \
+            .file_type(file_type) \
+            .file_name(os.path.basename(file_name or "audio.opus")) \
+            .file(stream)
+        if duration_ms is not None:
+            builder.duration(int(duration_ms))
+        req = CreateFileRequest.builder().request_body(builder.build()).build()
+        resp = upload_client.im.v1.file.create(req)
+        if resp.code == 0:
+            return json.loads(resp.raw.content).get("data", {}).get("file_key")
+        log.error(f"[upload_file_bytes_sdk] Failed (code {resp.code}): {resp.msg}")
+    except Exception as e:
+        log.error(f"[upload_file_bytes_sdk] Error: {e}")
+    return None
 
 
 @with_retry(max_retries=1)
@@ -885,4 +936,3 @@ def send_local_file_as_reply(message_id, file_path, file_type=None, caption=None
     if ok and caption:
         send_reply_sdk(message_id, caption)
     return ok
-

@@ -304,6 +304,11 @@ TYPESAFE_BASE_URL=https://api.typesafe.ai
 ENABLE_VOICE_REPLY=true
 # Edge-TTS 音色 (推荐: zh-CN-XiaoxiaoNeural / zh-CN-YunxiNeural)
 TTS_VOICE=zh-CN-XiaoxiaoNeural
+# 本地 ASR 可选安装 `requirements-voice.txt`，首次识别会下载模型
+# 安装命令：pip install -r requirements-voice.txt
+FASTER_WHISPER_MODEL=base
+FASTER_WHISPER_DEVICE=cpu
+FASTER_WHISPER_COMPUTE_TYPE=int8
 
 # ==========================================
 # 6. OTA 升级网络镜像源 (可选)
@@ -326,6 +331,7 @@ GITEE_MIRROR_URL=
    - `im:message.reaction`（消息表情回复状态标记）
    - `im:chat:readonly`（读取群聊名称）
    - `contact:user.base:readonly`（读取用户飞书昵称）
+   - `cardkit:card:write`（可选；开通后启用原生 CardKit 卡片实体更新与流式打字机效果。所有新发送交互卡片默认使用卡片 JSON 2.0；未开通此权限时仍可正常发送和更新 2.0 卡片。折叠步骤面板需要飞书客户端 7.32 及以上）
 3. **订阅核心事件**：
    - 添加事件：`im.message.receive_v1`（接收消息事件）
    - 卡片动作回调：`card.action.trigger`（自动支持，无需额外权限）

@@ -15,15 +15,74 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_FILE = os.path.join(BASE_DIR, "antigravity_bot.db")
 DB_TIMEOUT = 20.0
 
+_sync_db_conns = {}
+_sync_db_conns_lock = threading.RLock()
+
+
+class _SQLiteConnectionLease:
+    """Per-call lease around a thread-owned persistent SQLite connection."""
+    __slots__ = ("_conn",)
+
+    def __init__(self, conn):
+        object.__setattr__(self, "_conn", conn)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def __setattr__(self, name, value):
+        if name == "_conn":
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._conn, name, value)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is not None and self._conn.in_transaction:
+            self._conn.rollback()
+        self.close()
+        return False
+
+    def close(self):
+        # Existing call sites use close() as a per-operation release. Preserve
+        # that contract while keeping the underlying thread-local connection.
+        try:
+            if self._conn.in_transaction:
+                self._conn.rollback()
+            self._conn.isolation_level = ""
+        except Exception:
+            pass
+
+
+def _close_sync_db_conns():
+    with _sync_db_conns_lock:
+        entries = list(_sync_db_conns.values())
+        _sync_db_conns.clear()
+    for conn in entries:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+atexit.register(_close_sync_db_conns)
+
 def get_db():
-    conn = sqlite3.connect(DB_FILE, timeout=DB_TIMEOUT)
-    conn.row_factory = sqlite3.Row
-    try:
-        conn.execute('PRAGMA busy_timeout=5000')
-        conn.execute('PRAGMA synchronous=NORMAL')
-    except Exception as e:
-        log.debug(f"[database] PRAGMA setup skipped: {e}")
-    return conn
+    db_path = os.path.abspath(DB_FILE)
+    pool_key = (threading.get_ident(), db_path)
+    with _sync_db_conns_lock:
+        conn = _sync_db_conns.get(pool_key)
+        if conn is None:
+            conn = sqlite3.connect(db_path, timeout=DB_TIMEOUT, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            try:
+                conn.execute('PRAGMA busy_timeout=5000')
+                conn.execute('PRAGMA synchronous=NORMAL')
+            except Exception as e:
+                log.debug(f"[database] PRAGMA setup skipped: {e}")
+            _sync_db_conns[pool_key] = conn
+    return _SQLiteConnectionLease(conn)
 
 def init_db():
     with closing(get_db()) as conn:
@@ -341,13 +400,11 @@ atexit.register(_shutdown_all_async_db_conns)
 
 
 @asynccontextmanager
-async def _shared_aiosqlite_conn():
-    """Reuse a persistent WAL-mode aiosqlite connection per (event_loop, DB_FILE).
-    Eliminates per-query worker thread creation, SQLite handshake, and PRAGMA overhead.
-    """
+async def _shared_aiosqlite_conn(read_only=False):
+    """Reuse one persistent reader and one persistent writer per event loop/database."""
     loop = asyncio.get_running_loop()
     db_path = os.path.abspath(DB_FILE)
-    pool_key = (id(loop), db_path)
+    pool_key = (id(loop), db_path, "read" if read_only else "write")
 
     with _async_db_pool_guard:
         _prune_closed_loop_db_conns()
@@ -379,7 +436,7 @@ async def get_session_async(chat_id):
         cached = _hot_cache_get_session(chat_id)
         if cached is not None:
             return SessionDict(cached, _db_baseline=copy.deepcopy(cached))
-        async with _shared_aiosqlite_conn() as db:
+        async with _shared_aiosqlite_conn(read_only=True) as db:
             async with db.execute('SELECT data FROM chat_sessions WHERE chat_id = ?', (chat_id,)) as cursor:
                 row = await cursor.fetchone()
                 if row:
@@ -486,7 +543,7 @@ async def get_profile_async(user_id, fallback_chat_id=None):
                 missing_keys.append(qk)
 
         if missing_keys:
-            async with _shared_aiosqlite_conn() as db:
+            async with _shared_aiosqlite_conn(read_only=True) as db:
                 for qk in missing_keys:
                     q_list = []
                     async with db.execute('SELECT data FROM user_profiles WHERE user_id = ?', (qk,)) as cursor:
@@ -1316,4 +1373,3 @@ def get_and_clear_pending_update_notice():
             except Exception as e:
                 log.warning(f"[update_notice] Failed to parse pending_update_notice JSON: {e}")
     return None
-
