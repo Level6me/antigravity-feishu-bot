@@ -1,0 +1,11 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "feishu-bridge",
+  "displayName": "Feishu Bot Desktop Bridge",
+  "version": "1.0.0",
+  "description": "macOS Antigravity 2.0 桌面端与飞书机器人双向接力桥接插件（含 Sidecar 守护与 /feishu 回传技能）。",
+  "suggestedPrompts": [
+    "使用 /feishu 将当前桌面端进展同步回飞书会话",
+    "查看当前项目根目录下的 .agents/feishu_handoff.md 接力上下文并继续任务"
+  ]
+}

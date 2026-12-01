@@ -743,6 +743,22 @@ async def _process_single_task(chat_id, task):
                 pass
         elif session_data.get("_relay_handoff_context"):
             relay_handoff_context = session_data.get("_relay_handoff_context", "")
+
+        # Optional auto-pull from linked Antigravity Desktop conversation
+        if (
+            not relay_handoff_context
+            and session_data.get("desktop_auto_pull")
+            and isinstance(session_data.get("desktop_handoff"), dict)
+            and session_data["desktop_handoff"].get("desktop_conv_id")
+        ):
+            from utils.desktop_bridge import pull_from_desktop
+            pull_res = await loop.run_in_executor(
+                None,
+                lambda: pull_from_desktop(chat_id, session_data, only_if_newer=True),
+            )
+            if pull_res.get("has_updates") and pull_res.get("handoff_context"):
+                relay_handoff_context = pull_res["handoff_context"]
+                await save_session_async(chat_id, session_data)
     except Exception as e:
         log.warning(f"[Pipeline] Proactive session relay check failed: {e}")
 

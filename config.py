@@ -8,6 +8,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import Field
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+ENV_FILE = os.path.abspath(os.path.expanduser(os.getenv("FEISHU_ENV_FILE") or os.path.join(BASE_DIR, ".env")))
+BOT_FLAVOR = (os.getenv("FEISHU_BOT_FLAVOR") or "cli").strip().lower()
 
 
 class Settings(BaseSettings):
@@ -73,7 +75,7 @@ class Settings(BaseSettings):
     capacity_probe_timeout_seconds: int = Field(default=18, alias="CAPACITY_PROBE_TIMEOUT_SECONDS")
 
     model_config = SettingsConfigDict(
-        env_file=os.path.join(BASE_DIR, ".env"),
+        env_file=ENV_FILE,
         env_file_encoding="utf-8",
         extra="ignore",
         populate_by_name=True,
@@ -237,6 +239,22 @@ def recover_full_tool_call(
     return None
 
 
+def get_antigravity_desktop_home() -> str:
+    """Return the Antigravity 2.0 Desktop App data root (default: ~/.gemini/antigravity)."""
+    raw = os.getenv("ANTIGRAVITY_DESKTOP_HOME", "").strip()
+    if raw:
+        return os.path.abspath(os.path.expanduser(raw))
+    return os.path.expanduser("~/.gemini/antigravity")
+
+
+def get_antigravity_config_dir() -> str:
+    """Return the shared Antigravity customization config dir (default: ~/.gemini/config)."""
+    raw = os.getenv("ANTIGRAVITY_CONFIG_DIR", "").strip()
+    if raw:
+        return os.path.abspath(os.path.expanduser(raw))
+    return os.path.expanduser("~/.gemini/config")
+
+
 def get_oauth_token_path() -> str:
     return os.path.join(get_antigravity_home(), "antigravity-oauth-token")
 
@@ -268,16 +286,25 @@ def find_antigravity_bin() -> Optional[str]:
             if os.path.exists(c):
                 return c
 
-    # Try common locations
+    # Try common locations (Linux + macOS Homebrew / Antigravity.app)
     home = os.path.expanduser("~")
     candidates = [
         os.path.join(home, ".local/bin/agy"),
         os.path.join(home, ".local/bin/antigravity"),
-        "/root/.local/bin/agy",
-        "/root/.local/bin/antigravity",
+        os.path.join(home, ".npm-global/bin/agy"),
+        "/opt/homebrew/bin/agy",
+        "/opt/homebrew/bin/antigravity",
         "/usr/local/bin/agy",
         "/usr/local/bin/antigravity",
+        "/root/.local/bin/agy",
+        "/root/.local/bin/antigravity",
     ]
+    if sys.platform == "darwin":
+        candidates.extend([
+            "/Applications/Antigravity.app/Contents/Resources/app/bin/agy",
+            "/Applications/Antigravity.app/Contents/Resources/app/bin/antigravity",
+            os.path.join(home, "Applications/Antigravity.app/Contents/Resources/app/bin/agy"),
+        ])
     for c in candidates:
         if os.path.exists(c):
             return c

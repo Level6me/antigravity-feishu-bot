@@ -12,7 +12,7 @@ import aiosqlite
 from logger import log
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_FILE = os.path.join(BASE_DIR, "antigravity_bot.db")
+DB_FILE = os.path.abspath(os.path.expanduser(os.getenv("FEISHU_DB_PATH") or os.path.join(BASE_DIR, "antigravity_bot.db")))
 DB_TIMEOUT = 20.0
 
 def get_db():

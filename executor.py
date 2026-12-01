@@ -7,6 +7,7 @@ import json
 import uuid
 import re
 import subprocess
+import sys
 from typing import Optional
 from config import ANTIGRAVITY_BIN, DANGEROUSLY_SKIP_PERMISSIONS, get_brain_dir, get_transcript_path, BASE_DIR
 import config
@@ -137,28 +138,51 @@ def _get_process_tree_status(root_pid: int) -> dict:
                 except Exception:
                     continue
         else:
-            out = subprocess.check_output(
-                ["ps", "-eo", "pid,ppid,state,wchan:20,comm,cputime,args"],
-                text=True, timeout=3
-            ).strip()
-            for line in out.splitlines()[1:]:
-                parts = line.split(None, 6)
-                if len(parts) >= 6:
-                    try:
-                        p = int(parts[0])
-                        pp = int(parts[1])
-                        state = parts[2]
-                        wchan = parts[3]
-                        c = parts[4]
-                        t = _parse_cputime(parts[5])
-                        raw_args = parts[6] if len(parts) > 6 else c
-                        children_map.setdefault(pp, []).append(p)
-                        proc_info_map[p] = {
-                            "pid": p, "ppid": pp, "state": state, "wchan": wchan,
-                            "comm": c, "cputime": t, "args": raw_args
-                        }
-                    except (ValueError, TypeError):
-                        continue
+            if sys.platform == "darwin":
+                out = subprocess.check_output(
+                    ["ps", "-axo", "pid,ppid,state,comm,time,args"],
+                    text=True, timeout=3
+                ).strip()
+                for line in out.splitlines()[1:]:
+                    parts = line.split(None, 5)
+                    if len(parts) >= 5:
+                        try:
+                            p = int(parts[0])
+                            pp = int(parts[1])
+                            state = parts[2]
+                            c = os.path.basename(parts[3])
+                            t = _parse_cputime(parts[4])
+                            raw_args = parts[5] if len(parts) > 5 else c
+                            children_map.setdefault(pp, []).append(p)
+                            proc_info_map[p] = {
+                                "pid": p, "ppid": pp, "state": state, "wchan": "",
+                                "comm": c, "cputime": t, "args": raw_args
+                            }
+                        except (ValueError, TypeError):
+                            continue
+            else:
+                out = subprocess.check_output(
+                    ["ps", "-eo", "pid,ppid,state,wchan:20,comm,cputime,args"],
+                    text=True, timeout=3
+                ).strip()
+                for line in out.splitlines()[1:]:
+                    parts = line.split(None, 6)
+                    if len(parts) >= 6:
+                        try:
+                            p = int(parts[0])
+                            pp = int(parts[1])
+                            state = parts[2]
+                            wchan = parts[3]
+                            c = parts[4]
+                            t = _parse_cputime(parts[5])
+                            raw_args = parts[6] if len(parts) > 6 else c
+                            children_map.setdefault(pp, []).append(p)
+                            proc_info_map[p] = {
+                                "pid": p, "ppid": pp, "state": state, "wchan": wchan,
+                                "comm": c, "cputime": t, "args": raw_args
+                            }
+                        except (ValueError, TypeError):
+                            continue
 
         # BFS 遍历 root_pid 的整个子孙树（若已通过 /proc/<pid>/task/*/children 获取则直接复用）
         if fast_pids is not None:
@@ -244,8 +268,9 @@ def _get_process_tree_status(root_pid: int) -> dict:
     except Exception as e:
         log.warning(f"[Executor] Process tree check failed for PID {root_pid}: {e}")
         try:
+            ps_cpu_col = "time=" if sys.platform == "darwin" else "cputime="
             out = subprocess.check_output(
-                ["ps", "-p", str(root_pid), "-o", "cputime="],
+                ["ps", "-p", str(root_pid), "-o", ps_cpu_col],
                 text=True, timeout=2
             ).strip()
             return {

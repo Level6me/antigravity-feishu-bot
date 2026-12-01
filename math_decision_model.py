@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 import math
 import os
 import re
+import subprocess
 import time
 from typing import Dict, List, Literal, Optional, Set, Tuple
 
@@ -665,29 +666,54 @@ def snapshot_process_group_pids(leader_pid: int, fast_subtree: bool = False) -> 
         pgid = leader_pid
 
     parent_map: Dict[int, int] = {}
-    try:
-        for entry in os.listdir("/proc"):
-            if not entry.isdigit():
-                continue
-            pid = int(entry)
-            try:
-                with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore") as f:
-                    stat_str = f.read()
-                rpar = stat_str.rfind(")")
-                if rpar == -1:
+    if os.path.isdir("/proc"):
+        try:
+            for entry in os.listdir("/proc"):
+                if not entry.isdigit():
                     continue
-                fields = stat_str[rpar + 2 :].split()
-                if len(fields) < 3:
+                pid = int(entry)
+                try:
+                    with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore") as f:
+                        stat_str = f.read()
+                    rpar = stat_str.rfind(")")
+                    if rpar == -1:
+                        continue
+                    fields = stat_str[rpar + 2 :].split()
+                    if len(fields) < 3:
+                        continue
+                    ppid = int(fields[1])
+                    pgrp = int(fields[2])
+                    parent_map[pid] = ppid
+                    if pgrp == pgid or pid == leader_pid:
+                        pids.add(pid)
+                except OSError:
                     continue
-                ppid = int(fields[1])
-                pgrp = int(fields[2])
+        except OSError:
+            return pids
+    else:
+        # macOS / BSD fallback via `ps`
+        try:
+            out = subprocess.check_output(
+                ["ps", "-axo", "pid=,ppid=,pgid="],
+                text=True,
+                timeout=2,
+                stderr=subprocess.DEVNULL,
+            )
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                try:
+                    pid = int(parts[0])
+                    ppid = int(parts[1])
+                    pgrp = int(parts[2])
+                except ValueError:
+                    continue
                 parent_map[pid] = ppid
                 if pgrp == pgid or pid == leader_pid:
                     pids.add(pid)
-            except OSError:
-                continue
-    except OSError:
-        return pids
+        except Exception:
+            return pids
 
     # Include transitive descendants of any matched PID
     added = True
@@ -730,6 +756,39 @@ def measure_process_tree_vitality(
     total_io = 0
     running_pids: List[int] = []
     new_active_pids: List[int] = []
+
+    if not precomputed_cpu_states and not os.path.isdir("/proc"):
+        # macOS fallback: batch-collect state & cputime ticks (1 tick = 10ms) via `ps`
+        try:
+            ps_out = subprocess.check_output(
+                ["ps", "-axo", "pid=,state=,time="],
+                text=True,
+                timeout=2,
+                stderr=subprocess.DEVNULL,
+            )
+            mac_states: Dict[int, Tuple[str, int]] = {}
+            for line in ps_out.splitlines():
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                try:
+                    pid_val = int(parts[0])
+                    if pid_val not in all_pids:
+                        continue
+                    st_ch = parts[1][:1]
+                    t_str = parts[2]
+                    t_secs = 0.0
+                    t_parts = t_str.split(":")
+                    if len(t_parts) == 3:
+                        t_secs = float(t_parts[0]) * 3600 + float(t_parts[1]) * 60 + float(t_parts[2])
+                    elif len(t_parts) == 2:
+                        t_secs = float(t_parts[0]) * 60 + float(t_parts[1])
+                    mac_states[pid_val] = (st_ch, int(t_secs * 100))
+                except Exception:
+                    continue
+            precomputed_cpu_states = mac_states
+        except Exception:
+            pass
 
     for pid in all_pids:
         if precomputed_cpu_states and pid in precomputed_cpu_states:

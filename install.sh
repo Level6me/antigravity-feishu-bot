@@ -1,10 +1,186 @@
 #!/bin/bash
 
 # ==========================================
-# Antigravity Feishu Bot 交互式部署脚本
+# Antigravity Feishu Bot 跨平台一键部署脚本
+# 支持自动检测 Antigravity CLI 版 / 桌面版 / 双版本共存，并严格区分服务名
 # ==========================================
 
 set -e
+
+OS_NAME="$(uname -s)"
+CLI_SERVICE_NAME="feishu-bot"
+CLI_DAEMON_NAME="agy-daemon"
+DESKTOP_PM2_NAME="feishu-bot-desktop"
+DESKTOP_SIDECAR_ID="feishu-bridge/feishu-bot-desktop"
+
+# --- Antigravity 版本检测（CLI 版 / 桌面版 / 双版本共存） ---
+HAS_CLI=false
+CLI_BIN=""
+CLI_VER=""
+HAS_DESKTOP=false
+DESKTOP_TARGET=""
+DETECTED_MODE="none"
+
+detect_antigravity_editions() {
+    HAS_CLI=false
+    CLI_BIN=""
+    CLI_VER=""
+    HAS_DESKTOP=false
+    DESKTOP_TARGET=""
+
+    local cli_candidates=()
+    if command -v agy >/dev/null 2>&1; then
+        cli_candidates+=("$(command -v agy)")
+    fi
+    cli_candidates+=(
+        "$HOME/.local/bin/agy"
+        "/opt/homebrew/bin/agy"
+        "/usr/local/bin/agy"
+        "$HOME/.npm-global/bin/agy"
+    )
+    for c in "${cli_candidates[@]}"; do
+        if [ -n "$c" ] && [ -x "$c" ]; then
+            # 排除桌面端 .app 包内附带的二进制，以区分独立 CLI 版
+            if [[ "$c" != *".app/Contents/"* ]]; then
+                HAS_CLI=true
+                CLI_BIN="$c"
+                CLI_VER="$("$c" --version 2>/dev/null | head -n 1 || echo "unknown")"
+                break
+            fi
+        fi
+    done
+    if [ "$HAS_CLI" = false ] && [ -d "${ANTIGRAVITY_HOME:-$HOME/.gemini/antigravity-cli}" ]; then
+        HAS_CLI=true
+        CLI_VER="data-dir-detected"
+    fi
+
+    local desktop_candidates=(
+        "/Applications/Antigravity.app"
+        "$HOME/Applications/Antigravity.app"
+        "/opt/Antigravity"
+        "/usr/share/antigravity"
+    )
+    for d in "${desktop_candidates[@]}"; do
+        if [ -e "$d" ]; then
+            HAS_DESKTOP=true
+            DESKTOP_TARGET="$d"
+            break
+        fi
+    done
+    if [ "$HAS_DESKTOP" = false ] && command -v antigravity >/dev/null 2>&1; then
+        local ag_bin
+        ag_bin="$(command -v antigravity)"
+        if [ -n "$ag_bin" ] && [ "$ag_bin" != "$CLI_BIN" ]; then
+            HAS_DESKTOP=true
+            DESKTOP_TARGET="$ag_bin"
+        fi
+    fi
+    if [ "$HAS_DESKTOP" = false ] && [ -d "${ANTIGRAVITY_DESKTOP_HOME:-$HOME/.gemini/antigravity}" ]; then
+        HAS_DESKTOP=true
+        DESKTOP_TARGET="${ANTIGRAVITY_DESKTOP_HOME:-$HOME/.gemini/antigravity}"
+    fi
+
+    if [ "$HAS_CLI" = true ] && [ "$HAS_DESKTOP" = true ]; then
+        DETECTED_MODE="both"
+    elif [ "$HAS_DESKTOP" = true ]; then
+        DETECTED_MODE="desktop"
+    elif [ "$HAS_CLI" = true ]; then
+        DETECTED_MODE="cli"
+    else
+        DETECTED_MODE="none"
+    fi
+}
+
+print_detection_summary() {
+    echo "🔎 Antigravity 环境检测结果："
+    if [ "$HAS_CLI" = true ]; then
+        echo "   • CLI 版    : ✅ 已安装 (${CLI_BIN:-数据目录} | 版本: ${CLI_VER:-未知})"
+    else
+        echo "   • CLI 版    : ❌ 未检测到"
+    fi
+    if [ "$HAS_DESKTOP" = true ]; then
+        echo "   • 桌面版    : ✅ 已安装 (${DESKTOP_TARGET})"
+    else
+        echo "   • 桌面版    : ❌ 未检测到"
+    fi
+    echo "   • 判定模式  : ${DETECTED_MODE}"
+}
+
+start_or_restart_pm2_service() {
+    local svc_name="$1"
+    local entry_py="$2"
+    local extra_env_prefix="$3"
+    if pm2 describe "$svc_name" >/dev/null 2>&1; then
+        eval "${extra_env_prefix} pm2 restart \"$svc_name\" --update-env"
+        echo "✅ PM2 服务已重启: $svc_name"
+    else
+        eval "${extra_env_prefix} pm2 start venv/bin/python3 --name \"$svc_name\" -- \"$entry_py\""
+        echo "✅ PM2 服务已启动: $svc_name"
+    fi
+}
+
+deploy_cli_edition() {
+    echo ""
+    echo "🚀 [CLI 版部署] 服务名: ${CLI_SERVICE_NAME} + ${CLI_DAEMON_NAME}"
+    start_or_restart_pm2_service "$CLI_SERVICE_NAME" "main.py" "FEISHU_BOT_FLAVOR=cli"
+    start_or_restart_pm2_service "$CLI_DAEMON_NAME" "agy_daemon.py" "FEISHU_BOT_FLAVOR=cli"
+}
+
+deploy_desktop_edition() {
+    local is_coexist="${1:-false}"
+    echo ""
+    echo "🖥️ [桌面版部署] Sidecar: ${DESKTOP_SIDECAR_ID} | PM2: ${DESKTOP_PM2_NAME}"
+
+    if [ "$is_coexist" = true ] && [ ! -f ".env.desktop" ]; then
+        echo "------------------------------------------"
+        echo "💡 检测到 CLI 版与桌面版双版本共存："
+        echo "   • 如果希望两个版本【同时在线】，建议为桌面版配置独立的飞书机器人凭据 (.env.desktop + 独立数据库 antigravity_bot_desktop.db)。"
+        echo "   • 若留空跳过，桌面版将共享 .env（请勿同时运行两个同 AppID 实例以免争抢飞书消息）。"
+        read -p "是否为桌面版单独配置 .env.desktop？[y/N]: " setup_desktop_env
+        if [[ "$setup_desktop_env" =~ ^[Yy]$ ]]; then
+            read -p "👉 桌面版 FEISHU_APP_ID: " d_app_id
+            read -p "👉 桌面版 FEISHU_APP_SECRET: " d_app_secret
+            if [ -n "$d_app_id" ] && [ -n "$d_app_secret" ]; then
+                echo "FEISHU_APP_ID=$d_app_id" > .env.desktop
+                echo "FEISHU_APP_SECRET=$d_app_secret" >> .env.desktop
+                echo "FEISHU_BOT_FLAVOR=desktop" >> .env.desktop
+                echo "✅ .env.desktop 已生成。"
+            fi
+        fi
+    fi
+
+    # 1. 注册 Antigravity 2.0 原生桌面端插件与 Sidecar (feishu-bridge/feishu-bot-desktop)
+    if [ -f "tools/install_macos_desktop.py" ]; then
+        echo "🧩 正在安装/校验 Antigravity 桌面端插件 (${DESKTOP_SIDECAR_ID})..."
+        venv/bin/python3 tools/install_macos_desktop.py || python3 tools/install_macos_desktop.py || true
+    fi
+
+    # 2. 按需在 PM2 注册独立的桌面版后台服务 (feishu-bot-desktop)
+    local env_prefix="FEISHU_BOT_FLAVOR=desktop"
+    if [ -f ".env.desktop" ]; then
+        env_prefix="${env_prefix} FEISHU_ENV_FILE=$(pwd)/.env.desktop FEISHU_DB_PATH=$(pwd)/antigravity_bot_desktop.db"
+    fi
+    if [ "$is_coexist" = true ] && [ ! -f ".env.desktop" ]; then
+        read -p "是否也在 PM2 启动 '${DESKTOP_PM2_NAME}'（未配置 .env.desktop 时建议仅由桌面端 Sidecar 拉起）？[y/N]: " start_desk_pm2
+        if [[ "$start_desk_pm2" =~ ^[Yy]$ ]]; then
+            start_or_restart_pm2_service "$DESKTOP_PM2_NAME" "main.py" "$env_prefix"
+        else
+            echo "⏭️ 已跳过 PM2 '${DESKTOP_PM2_NAME}'，桌面版将由 Antigravity 2.0 Sidecar (${DESKTOP_SIDECAR_ID}) 托管。"
+        fi
+    else
+        read -p "是否在 PM2 启动/重启桌面版后台服务 '${DESKTOP_PM2_NAME}'？[Y/n]: " start_desk_pm2
+        if [[ ! "$start_desk_pm2" =~ ^[Nn]$ ]]; then
+            start_or_restart_pm2_service "$DESKTOP_PM2_NAME" "main.py" "$env_prefix"
+        fi
+    fi
+}
+
+# --- 快捷子命令：detect / update / uninstall ---
+if [ "$1" == "detect" ]; then
+    detect_antigravity_editions
+    print_detection_summary
+    exit 0
+fi
 
 if [ "$1" == "update" ]; then
     echo "=========================================="
@@ -12,20 +188,30 @@ if [ "$1" == "update" ]; then
     echo "=========================================="
     echo "⬇️ 正在拉取最新代码..."
     git pull origin main || true
-    
+
     if [ -d "venv" ]; then
         echo "📦 更新依赖..."
         source venv/bin/activate
         pip install -r requirements.txt || true
     fi
-    
-    echo "🚀 正在重启服务..."
+
+    echo "🚀 正在按现有服务名重启运行中的服务..."
     if command -v pm2 &> /dev/null; then
-        pm2 restart feishu-bot || true
-        pm2 restart agy-daemon || true
+        for svc in "$CLI_SERVICE_NAME" "$CLI_DAEMON_NAME" "$DESKTOP_PM2_NAME"; do
+            if pm2 describe "$svc" >/dev/null 2>&1; then
+                pm2 restart "$svc" --update-env || true
+                echo "   ↻ 已重启: $svc"
+            fi
+        done
         pm2 save || true
     else
         echo "⚠️ 未检测到 PM2，可能需要您手动重启服务。"
+    fi
+
+    detect_antigravity_editions
+    if [ "$HAS_DESKTOP" = true ] && [ -f "tools/install_macos_desktop.py" ]; then
+        echo "🧩 正在同步刷新桌面端插件 (${DESKTOP_SIDECAR_ID})..."
+        venv/bin/python3 tools/install_macos_desktop.py || python3 tools/install_macos_desktop.py || true
     fi
     echo "✅ 升级并重启完成！"
     exit 0
@@ -41,16 +227,21 @@ if [ "$1" == "uninstall" ]; then
         exit 0
     fi
 
-    echo "🛑 正在停止后台服务..."
+    echo "🛑 正在停止并清理所有区分命名的后台服务..."
     if command -v pm2 &> /dev/null; then
-        pm2 delete feishu-bot || true
-        pm2 delete agy-daemon || true
+        for svc in "$CLI_SERVICE_NAME" "$CLI_DAEMON_NAME" "$DESKTOP_PM2_NAME"; do
+            pm2 delete "$svc" >/dev/null 2>&1 || true
+        done
         pm2 save || true
     else
         echo "⚠️ 未检测到 PM2，跳过服务清理。"
     fi
-    echo "✅ 后台服务已停止并移除。"
-    
+
+    if [ -f "tools/install_macos_desktop.py" ]; then
+        python3 tools/install_macos_desktop.py --disable >/dev/null 2>&1 || true
+    fi
+    echo "✅ 后台服务与桌面端 Sidecar 注册已停止并移除。"
+
     SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )"
     if [[ "$(basename "$SCRIPT_DIR")" == "antigravity-feishu-bot" ]]; then
         cd ..
@@ -60,36 +251,79 @@ if [ "$1" == "uninstall" ]; then
         echo "🗑️ 正在彻底删除项目源码目录: $SCRIPT_DIR/antigravity-feishu-bot ..."
         rm -rf "$SCRIPT_DIR/antigravity-feishu-bot"
     fi
-    
+
     if [ -f "install.sh" ]; then
         rm -f install.sh
     fi
-    
-    # 只移除本项目注册的 PM2 服务，绝不递归删除整个 ~/.pm2
-    # （其中可能包含用户其他应用的服务配置与日志）
-    echo "ℹ️ 已停止并移除本项目注册的 PM2 服务。"
-    echo "ℹ️ 如需清理 ~/.pm2 中的其他 PM2 应用与历史日志，请手动执行：rm -rf ~/.pm2"
-    
-    echo "✅ 彻底卸载完成！项目所有文件及后台服务已被完全清除。"
+
+    echo "ℹ️ 已停止并移除本项目注册的 PM2 服务 (${CLI_SERVICE_NAME}, ${CLI_DAEMON_NAME}, ${DESKTOP_PM2_NAME})。"
+    echo "✅ 彻底卸载完成！"
     exit 0
 fi
+
+# --- 解析可选部署参数 (--mode auto|cli|desktop|both) ---
+REQUESTED_MODE="auto"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --mode)
+            REQUESTED_MODE="${2:-auto}"
+            shift 2
+            ;;
+        --mode=*)
+            REQUESTED_MODE="${1#*=}"
+            shift
+            ;;
+        *)
+            shift
+            ;;
+    esac
+done
+
 # --- 1. 欢迎与环境检测 ---
 if [ "$EUID" -eq 0 ]; then
     echo "❌ 错误: 发现你正在使用 root 权限 (sudo) 运行此脚本！"
-    echo "为了避免权限错乱和安全风险，请【不要】使用 sudo 执行本脚本。"
-    echo "只需作为普通用户运行 (./install.sh)，脚本在最后配置开机自启时会自动向你索要临时授权。"
+    echo "请使用普通用户运行 (./install.sh)。"
     exit 1
 fi
 
 echo "=========================================="
 echo "    Antigravity Feishu Bot 一键部署脚本"
+echo "    (支持 CLI / Desktop / 双版本共存)"
 echo "=========================================="
 echo ""
 
-read -p "即将开始检测环境并自动部署飞书机器人，确定要继续吗？[Y/n]: " confirm_install
-if [[ "$confirm_install" =~ ^[Nn]$ ]]; then
-    echo "✅ 已取消部署操作。"
-    exit 0
+detect_antigravity_editions
+print_detection_summary
+echo ""
+
+DEPLOY_MODE="$REQUESTED_MODE"
+if [ "$DEPLOY_MODE" = "auto" ]; then
+    DEPLOY_MODE="$DETECTED_MODE"
+fi
+
+if [ "$DEPLOY_MODE" = "none" ]; then
+    echo "⚠️ 警告: 未检测到 Antigravity CLI 版或桌面版！"
+    read -p "是否强制按 CLI 版继续部署？[y/N]: " force_deploy
+    if [[ ! "$force_deploy" =~ ^[Yy]$ ]]; then
+        exit 1
+    fi
+    DEPLOY_MODE="cli"
+elif [ "$DEPLOY_MODE" = "both" ]; then
+    echo "🔀 检测到本机同时安装了【CLI 版】和【桌面版】，将按以下独立服务名共存部署："
+    echo "   • CLI 版    -> PM2: ${CLI_SERVICE_NAME} + ${CLI_DAEMON_NAME}"
+    echo "   • 桌面版    -> Sidecar: ${DESKTOP_SIDECAR_ID} / PM2: ${DESKTOP_PM2_NAME}"
+    read -p "请选择部署范围 [1=双版本同时部署(默认) / 2=仅CLI版 / 3=仅桌面版]: " mode_choice
+    case "$mode_choice" in
+        2) DEPLOY_MODE="cli" ;;
+        3) DEPLOY_MODE="desktop" ;;
+        *) DEPLOY_MODE="both" ;;
+    esac
+else
+    read -p "即将按【${DEPLOY_MODE}】模式自动部署飞书机器人，确定要继续吗？[Y/n]: " confirm_install
+    if [[ "$confirm_install" =~ ^[Nn]$ ]]; then
+        echo "✅ 已取消部署操作。"
+        exit 0
+    fi
 fi
 
 if ! command -v python3 &> /dev/null; then
@@ -98,23 +332,29 @@ if ! command -v python3 &> /dev/null; then
 fi
 
 if ! command -v pm2 &> /dev/null; then
-    echo "⚠️ 未检测到 pm2，准备尝试自动安装 Node.js, npm 和 pm2..."
-    
-    if ! command -v npm &> /dev/null; then
-        echo "⚠️ 未检测到 npm，准备通过 apt-get 安装 nodejs 和 npm..."
-        if command -v apt-get &> /dev/null; then
-            echo "👉 需要 sudo 权限来安装依赖包："
-            sudo apt-get update
-            sudo apt-get install -y nodejs npm
-        else
-            echo "❌ 错误: 未找到 apt-get，无法自动安装 nodejs 和 npm。请手动安装后重试。"
-            exit 1
+    echo "⚠️ 未检测到 pm2，准备尝试自动安装 Node.js / npm / pm2..."
+    if [ "$OS_NAME" = "Darwin" ]; then
+        if ! command -v npm &> /dev/null; then
+            if command -v brew &> /dev/null; then
+                brew install node
+            else
+                echo "❌ 错误: 未检测到 npm 与 Homebrew，请先安装 Node.js 后重试。"
+                exit 1
+            fi
         fi
+        npm install -g pm2
+    else
+        if ! command -v npm &> /dev/null; then
+            if command -v apt-get &> /dev/null; then
+                sudo apt-get update
+                sudo apt-get install -y nodejs npm
+            else
+                echo "❌ 错误: 未找到 apt-get，无法自动安装 nodejs 和 npm。请手动安装后重试。"
+                exit 1
+            fi
+        fi
+        sudo npm install -g pm2
     fi
-    
-    echo "⬇️ 正在全局安装 pm2..."
-    sudo npm install -g pm2
-    
     if ! command -v pm2 &> /dev/null; then
         echo "❌ 错误: pm2 自动安装失败，请手动执行 npm install -g pm2"
         exit 1
@@ -122,25 +362,13 @@ if ! command -v pm2 &> /dev/null; then
     echo "✅ pm2 自动安装成功。"
 fi
 
-if ! command -v agy &> /dev/null && ! command -v antigravity &> /dev/null && [ ! -f "$HOME/.local/bin/agy" ]; then
-    echo "⚠️ 警告: 未检测到 Antigravity (agy) 底层引擎！飞书机器人依赖该引擎执行核心任务。"
-    echo "请确保您已经正确安装了 Antigravity CLI，否则机器人将无法正常工作。"
-    read -p "是否强制继续部署？[y/N]: " force_deploy
-    if [[ ! "$force_deploy" =~ ^[Yy]$ ]]; then
-        exit 1
-    fi
-fi
-
-echo "✅ 环境检测通过 (python3, pm2, agy)"
-echo ""
-
 # --- 2. 源码获取与更新 ---
 REPO_URL="https://github.com/Level6me/antigravity-feishu-bot.git"
 if [ ! -f "main.py" ]; then
     echo "⚠️ 未在当前目录检测到核心文件 (main.py)，准备克隆或更新代码仓库..."
     if [ ! -d "antigravity-feishu-bot" ]; then
         echo "⬇️ 正在从 GitHub 克隆项目..."
-        git clone $REPO_URL
+        git clone "$REPO_URL"
     fi
     cd antigravity-feishu-bot
     echo "⬇️ 正在拉取最新代码..."
@@ -183,18 +411,12 @@ echo ""
 echo "📦 开始配置 Python 虚拟环境并安装依赖..."
 if [ ! -d "venv" ]; then
     if ! python3 -m venv venv; then
-        echo "⚠️ 虚拟环境创建失败，可能是因为缺失 python3-venv。"
-        if command -v apt-get &> /dev/null; then
-            echo "👉 尝试通过 apt-get 自动安装 python3-venv (需要 sudo 权限)..."
+        if [ "$OS_NAME" != "Darwin" ] && command -v apt-get &> /dev/null; then
             sudo apt-get update
             sudo apt-get install -y python3-venv python3.12-venv || true
-            
-            if ! python3 -m venv venv; then
-                echo "❌ 错误: 自动安装 python3-venv 后仍无法创建虚拟环境，请手动解决。"
-                exit 1
-            fi
+            python3 -m venv venv || { echo "❌ 创建 venv 失败"; exit 1; }
         else
-            echo "❌ 错误: 未找到 apt-get，无法自动安装 python3-venv。请手动解决。"
+            echo "❌ 错误: 无法创建 Python 虚拟环境，请手动检查 python3 -m venv。"
             exit 1
         fi
     fi
@@ -203,55 +425,51 @@ else
     echo "✅ 虚拟环境 (venv) 已存在。"
 fi
 
-# 激活虚拟环境并安装依赖
 source venv/bin/activate
 pip install --upgrade pip
 if [ -f requirements.txt ]; then
     pip install -r requirements.txt
 else
-    echo "⚠️ 未找到 requirements.txt，尝试直接安装 lark-oapi..."
     pip install lark-oapi
 fi
 echo "✅ 依赖安装完成。"
 echo ""
 
-# --- 5. PM2 启动服务 ---
-echo "🚀 准备启动机器人后台服务..."
-read -p "是否立即使用 PM2 启动/重启 feishu-bot 服务？[Y/n]: " start_pm2
-if [[ ! "$start_pm2" =~ ^[Nn]$ ]]; then
-    # 检查进程是否存在
-    # 使用 pm2 describe 精确判断进程是否存在，避免 grep 子串误匹配
-    # （如 feishusaver-bot / codex-feishu-bot 会把 feishu-bot 误判为已存在）
-    if pm2 describe feishu-bot >/dev/null 2>&1; then
-        pm2 restart feishu-bot
-        echo "✅ 服务已重启。"
-    else
-        pm2 start venv/bin/python3 --name "feishu-bot" -- main.py
-        echo "✅ 服务已启动。"
-    fi
+# --- 5. 按版本启动并区分服务名 ---
+echo "🚀 开始按模式 [${DEPLOY_MODE}] 部署服务..."
+case "$DEPLOY_MODE" in
+    cli)
+        deploy_cli_edition
+        ;;
+    desktop)
+        deploy_desktop_edition "false"
+        ;;
+    both)
+        deploy_cli_edition
+        deploy_desktop_edition "true"
+        ;;
+esac
 
-    echo "🚀 准备启动本地语言服务器守护进程 (LSP Daemon)..."
-    if pm2 describe agy-daemon >/dev/null 2>&1; then
-        pm2 restart agy-daemon
-        echo "✅ LSP 守护进程已重启。"
-    else
-        pm2 start venv/bin/python3 --name "agy-daemon" -- agy_daemon.py
-        echo "✅ LSP 守护进程已启动。"
-    fi
-    
+if command -v pm2 &> /dev/null; then
+    echo ""
     echo "💾 正在保存 PM2 进程列表..."
-    pm2 save
-    echo ""
-    echo "⚙️  正在自动配置系统开机自启..."
-    STARTUP_CMD=$(pm2 startup | grep 'sudo')
+    pm2 save || true
+    echo "⚙️  正在配置系统开机自启..."
+    STARTUP_CMD=$(pm2 startup 2>/dev/null | grep -E 'sudo|launchctl' | head -n 1 || true)
     if [ -n "$STARTUP_CMD" ]; then
-        echo "⚠️  接下来将为您配置开机服务，可能会提示输入您的开机密码（输入时不会显示字符，按回车即可）："
-        eval "$STARTUP_CMD"
-        echo "✅ 开机自启配置完成！"
+        echo "ℹ️ 如需开机自启，可执行或授权以下命令："
+        echo "   $STARTUP_CMD"
+        if [ "$OS_NAME" != "Darwin" ]; then
+            eval "$STARTUP_CMD" || true
+        fi
     fi
-    echo ""
-    echo "🎉 部署完成！你的飞书机器人现在应该已经上线了。"
-    echo "👉 你可以使用 'pm2 logs feishu-bot' 来查看实时运行日志。"
-else
-    echo "⏭️ 跳过启动。你可以稍后手动运行: pm2 start venv/bin/python3 --name \"feishu-bot\" -- main.py"
+fi
+
+echo ""
+echo "🎉 部署完成！服务命名与查看命令："
+if [ "$DEPLOY_MODE" = "cli" ] || [ "$DEPLOY_MODE" = "both" ]; then
+    echo "   • CLI 版日志 : pm2 logs ${CLI_SERVICE_NAME}  (守护: ${CLI_DAEMON_NAME})"
+fi
+if [ "$DEPLOY_MODE" = "desktop" ] || [ "$DEPLOY_MODE" = "both" ]; then
+    echo "   • 桌面版托管 : Antigravity 2.0 Sidecar [${DESKTOP_SIDECAR_ID}] / PM2 [${DESKTOP_PM2_NAME}]"
 fi

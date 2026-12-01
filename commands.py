@@ -320,55 +320,90 @@ def get_version_string(commit_ref="HEAD"):
 
 _GIT_HEAD_SUMMARY_CACHE = {"ts": 0.0, "branch": "", "commit": "", "ver": ""}
 _PROC_CPU_LAST = {"utime_stime": 0, "wall": 0.0}
+_POSIX_CPU_LAST = {"cpu_sec": 0.0, "wall": 0.0}
+_BOT_START_MONOTONIC = time.monotonic()
+
+
+def _format_uptime_cn(proc_up_sec: float) -> str:
+    if proc_up_sec < 60:
+        return "<1分钟"
+    days = int(proc_up_sec // 86400)
+    hours = int((proc_up_sec % 86400) // 3600)
+    mins = int((proc_up_sec % 3600) // 60)
+    parts = []
+    if days > 0:
+        parts.append(f"{days}天")
+    if hours > 0:
+        parts.append(f"{hours}小时")
+    parts.append(f"{mins}分钟")
+    return "".join(parts)
 
 
 def _read_self_proc_metrics() -> tuple[float, float, str]:
-    """Read CPU%, RSS MB, and uptime directly from Linux /proc/self in <0.2ms (zero subprocesses)."""
+    """Read CPU%, RSS MB, and uptime from Linux /proc/self or macOS/POSIX resource+times."""
     mem_mb = 0.0
     cpu_pct = 0.0
     uptime_str = "<1分钟"
+    if os.path.exists("/proc/self/stat"):
+        try:
+            clk_tck = os.sysconf("SC_CLK_TCK") or 100
+            with open("/proc/self/stat", "r", encoding="utf-8") as sf:
+                raw = sf.read()
+            rparen = raw.rfind(")")
+            fields = raw[rparen + 2 :].split()
+            utime = int(fields[11])
+            stime = int(fields[12])
+            starttime_ticks = int(fields[19])
+
+            with open("/proc/uptime", "r", encoding="utf-8") as uf:
+                sys_up_sec = float(uf.read().split()[0])
+
+            proc_up_sec = max(0.0, sys_up_sec - (starttime_ticks / float(clk_tck)))
+            uptime_str = _format_uptime_cn(proc_up_sec)
+
+            now_wall = time.monotonic()
+            total_ticks = utime + stime
+            prev_wall = _PROC_CPU_LAST["wall"]
+            if prev_wall > 0 and (now_wall - prev_wall) >= 0.05:
+                delta_cpu_sec = max(0.0, (total_ticks - _PROC_CPU_LAST["utime_stime"]) / float(clk_tck))
+                cpu_pct = round(min(100.0, (delta_cpu_sec / (now_wall - prev_wall)) * 100.0), 1)
+            elif proc_up_sec > 0:
+                cpu_pct = round(min(100.0, ((total_ticks / float(clk_tck)) / proc_up_sec) * 100.0), 1)
+            _PROC_CPU_LAST["utime_stime"] = total_ticks
+            _PROC_CPU_LAST["wall"] = now_wall
+
+            with open("/proc/self/status", "r", encoding="utf-8") as stf:
+                for line in stf:
+                    if line.startswith("VmRSS:"):
+                        kb = int(line.split()[1])
+                        mem_mb = round(kb / 1024.0, 1)
+                        break
+            return cpu_pct, mem_mb, uptime_str
+        except Exception:
+            pass
+
+    # macOS / POSIX fallback (zero /proc dependency)
     try:
-        clk_tck = os.sysconf("SC_CLK_TCK") or 100
-        with open("/proc/self/stat", "r", encoding="utf-8") as sf:
-            raw = sf.read()
-        rparen = raw.rfind(")")
-        fields = raw[rparen + 2 :].split()
-        utime = int(fields[11])
-        stime = int(fields[12])
-        starttime_ticks = int(fields[19])
+        import resource
+        import sys
+        usage = resource.getrusage(resource.RUSAGE_SELF)
+        # macOS ru_maxrss is in bytes; Linux/BSD is in kilobytes
+        divisor = (1024.0 * 1024.0) if sys.platform == "darwin" else 1024.0
+        mem_mb = round(float(usage.ru_maxrss) / divisor, 1)
+        proc_up_sec = max(0.0, time.monotonic() - _BOT_START_MONOTONIC)
+        uptime_str = _format_uptime_cn(proc_up_sec)
 
-        with open("/proc/uptime", "r", encoding="utf-8") as uf:
-            sys_up_sec = float(uf.read().split()[0])
-
-        proc_up_sec = max(0.0, sys_up_sec - (starttime_ticks / float(clk_tck)))
-        days = int(proc_up_sec // 86400)
-        hours = int((proc_up_sec % 86400) // 3600)
-        mins = int((proc_up_sec % 3600) // 60)
-        parts = []
-        if days > 0:
-            parts.append(f"{days}天")
-        if hours > 0:
-            parts.append(f"{hours}小时")
-        parts.append(f"{mins}分钟")
-        uptime_str = "".join(parts) if proc_up_sec >= 60 else "<1分钟"
-
+        t = os.times()
+        cur_cpu_sec = float(t.user + t.system)
         now_wall = time.monotonic()
-        total_ticks = utime + stime
-        prev_wall = _PROC_CPU_LAST["wall"]
+        prev_wall = _POSIX_CPU_LAST["wall"]
         if prev_wall > 0 and (now_wall - prev_wall) >= 0.05:
-            delta_cpu_sec = max(0.0, (total_ticks - _PROC_CPU_LAST["utime_stime"]) / float(clk_tck))
-            cpu_pct = round(min(100.0, (delta_cpu_sec / (now_wall - prev_wall)) * 100.0), 1)
+            delta_cpu = max(0.0, cur_cpu_sec - _POSIX_CPU_LAST["cpu_sec"])
+            cpu_pct = round(min(100.0, (delta_cpu / (now_wall - prev_wall)) * 100.0), 1)
         elif proc_up_sec > 0:
-            cpu_pct = round(min(100.0, ((total_ticks / float(clk_tck)) / proc_up_sec) * 100.0), 1)
-        _PROC_CPU_LAST["utime_stime"] = total_ticks
-        _PROC_CPU_LAST["wall"] = now_wall
-
-        with open("/proc/self/status", "r", encoding="utf-8") as stf:
-            for line in stf:
-                if line.startswith("VmRSS:"):
-                    kb = int(line.split()[1])
-                    mem_mb = round(kb / 1024.0, 1)
-                    break
+            cpu_pct = round(min(100.0, (cur_cpu_sec / proc_up_sec) * 100.0), 1)
+        _POSIX_CPU_LAST["cpu_sec"] = cur_cpu_sec
+        _POSIX_CPU_LAST["wall"] = now_wall
     except Exception:
         pass
     return cpu_pct, mem_mb, uptime_str
@@ -1767,6 +1802,121 @@ async def handle_slash_command(user_text, message_id, chat_id, session_data, run
         await asyncio.get_running_loop().run_in_executor(
             None, lambda: send_interactive_card_sdk(message_id, card)
         )
+        return True, user_text
+
+    elif first_word.lower() == "/desktop":
+        if not (is_admin(chat_id) or has_scope(chat_id, SCOPE_PROJECT)):
+            await asyncio.get_running_loop().run_in_executor(
+                None, lambda: send_reply_sdk(message_id, "🔒 权限不足：当前会话无桌面端接力权限 (`SCOPE_PROJECT`)。")
+            )
+            return True, user_text
+
+        from utils.desktop_bridge import handoff_to_desktop
+
+        raw_arg = user_text[len(first_word):].strip()
+        sub = raw_arg.lower()
+        link = session_data.get("desktop_handoff") if isinstance(session_data.get("desktop_handoff"), dict) else {}
+
+        if sub == "status":
+            conv_id = link.get("desktop_conv_id") or "未绑定"
+            proj_dir = link.get("project_dir") or session_data.get("project") or "默认"
+            auto_flag = "开启" if session_data.get("desktop_auto_pull") else "关闭"
+            transport = link.get("transport") or "未触发"
+            msg = (
+                "🖥️ **Antigravity 桌面端联动状态**\n\n"
+                f"• 关联桌面端会话：`{conv_id}`\n"
+                f"• 工作区路径：`{proj_dir}`\n"
+                f"• 上次接力通道：`{transport}`\n"
+                f"• 自动拉取桌面端进展：{'✅ ' + auto_flag if session_data.get('desktop_auto_pull') else '⏸️ ' + auto_flag}"
+            )
+            await asyncio.get_running_loop().run_in_executor(None, lambda: send_reply_sdk(message_id, msg))
+            return True, user_text
+
+        if sub in ("auto on", "auto true", "auto 1"):
+            session_data["desktop_auto_pull"] = True
+            await save_session_async(chat_id, session_data)
+            await asyncio.get_running_loop().run_in_executor(
+                None, lambda: send_reply_sdk(message_id, "✅ 已开启「桌面端自动拉取」：在桌面端继续对话后，回到飞书发消息时将自动同步最新上下文。")
+            )
+            return True, user_text
+
+        if sub in ("auto off", "auto false", "auto 0"):
+            session_data["desktop_auto_pull"] = False
+            await save_session_async(chat_id, session_data)
+            await asyncio.get_running_loop().run_in_executor(
+                None, lambda: send_reply_sdk(message_id, "⏸️ 已关闭「桌面端自动拉取」，后续可通过 `/pull` 手动拉回进展。")
+            )
+            return True, user_text
+
+        if sub in ("unlink", "clear", "reset"):
+            session_data.pop("desktop_handoff", None)
+            session_data.pop("desktop_auto_pull", None)
+            await save_session_async(chat_id, session_data)
+            await asyncio.get_running_loop().run_in_executor(
+                None, lambda: send_reply_sdk(message_id, "🧹 已解除与 Antigravity 桌面端会话的接力绑定。")
+            )
+            return True, user_text
+
+        res = await asyncio.get_running_loop().run_in_executor(
+            None, lambda: handoff_to_desktop(chat_id, session_data, extra_instruction=raw_arg)
+        )
+        await save_session_async(chat_id, session_data)
+
+        transport = res.get("transport")
+        d_conv = res.get("desktop_conv_id") or ""
+        h_file = res.get("handoff_file") or ""
+        proj_dir = res.get("project_dir") or ""
+        if transport in ("conversation_service", "agentapi"):
+            msg = (
+                "🖥️ **已将当前飞书会话接力到 Antigravity 桌面端！**\n\n"
+                f"• 通道：`{transport}`\n"
+                f"• 桌面端会话 ID：`{d_conv or '已创建'}`\n"
+                f"• 工作区：`{proj_dir}`\n"
+                f"• 接力文件：`{h_file}`\n\n"
+                "💡 在桌面端完成后，输入 `/feishu` 可主动回传，或回到飞书直接发送 `/pull` 拉回上下文。"
+            )
+        else:
+            msg = (
+                "📝 **已生成桌面端接力上下文（当前未检测到运行中的桌面端 Sidecar/LS 接口）**\n\n"
+                f"• 工作区：`{proj_dir}`\n"
+                f"• 接力文件已写入：`{h_file}`\n\n"
+                "💡 在 macOS Antigravity 桌面端打开该工作区并引用 `@.agents/feishu_handoff.md` 即可接手；"
+                "完成后在飞书发送 `/pull` 即可把桌面端进展拉回。"
+            )
+        await asyncio.get_running_loop().run_in_executor(None, lambda: send_reply_sdk(message_id, msg))
+        return True, user_text
+
+    elif first_word.lower() in ("/pull", "/pull-desktop"):
+        if not (is_admin(chat_id) or has_scope(chat_id, SCOPE_PROJECT)):
+            await asyncio.get_running_loop().run_in_executor(
+                None, lambda: send_reply_sdk(message_id, "🔒 权限不足：当前会话无桌面端同步权限 (`SCOPE_PROJECT`)。")
+            )
+            return True, user_text
+
+        from utils.desktop_bridge import pull_from_desktop
+
+        res = await asyncio.get_running_loop().run_in_executor(
+            None, lambda: pull_from_desktop(chat_id, session_data, only_if_newer=False)
+        )
+        if not res.get("ok"):
+            reason = res.get("reason") or "未获取到桌面端会话数据"
+            await asyncio.get_running_loop().run_in_executor(
+                None, lambda: send_reply_sdk(message_id, f"⚠️ **拉取桌面端进展失败**：{reason}")
+            )
+            return True, user_text
+
+        await save_session_async(chat_id, session_data)
+        d_conv = res.get("desktop_conv_id", "")
+        turns_cnt = res.get("turns_count", 0)
+        preview = res.get("summary_preview") or "已注入最新桌面端上下文"
+        msg = (
+            "🔄 **已将 Antigravity 桌面端进展拉回飞书会话！**\n\n"
+            f"• 桌面端会话 ID：`{d_conv}`\n"
+            f"• 同步轮次：`{turns_cnt}` 条\n"
+            f"• 最新进展摘要：{preview}\n\n"
+            "✅ 已自动注入下一轮上下文，现在可直接继续发送指令。"
+        )
+        await asyncio.get_running_loop().run_in_executor(None, lambda: send_reply_sdk(message_id, msg))
         return True, user_text
 
     # Dispatch command to plugin manager

@@ -231,6 +231,7 @@ _HELP_STATIC_COMMANDS = {
     "/schedule", "/quota", "/status", "/steer", "/plugin", "/plugins",
     "/pluginreload", "/mcp", "/agyplugin", "/skills", "/skill", "/stop", "/s1", "/sys1", "/system1",
     "/ping", "/update", "/help", "/user", "/auth", "/transport", "/perm", "/perms",
+    "/desktop", "/pull", "/pull-desktop",
 }
 
 
@@ -319,6 +320,8 @@ def build_help_card(is_admin_user: bool = False, plugins=None, active_tab: str =
                 "tag": "markdown",
                 "content": (
                     "⚡ **系统管理、ACP 与生态扩展：**\n"
+                    "• `/desktop [附加任务|status|auto on|off|unlink]` : 一键将当前会话接力至 Antigravity 桌面端界面\n"
+                    "• `/pull`（或 `/pull-desktop`）: 从关联的桌面端会话拉回最新对话与进展到飞书\n"
                     "• `/steer <追加内容>` : 向运行中的 ACP 会话排队追加指令（当前回合结束后自动续跑，无需 `/stop`）\n"
                     "• `/plugin [reload]` : 管理**机器人扩展插件**（查看、GitHub 安装与热重载）\n"
                     "• `/skills [list|add|search|use|unuse|enable|disable|install ...]` : 弹出 Antigravity Skills 技能管理中心\n"

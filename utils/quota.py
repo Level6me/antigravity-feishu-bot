@@ -62,8 +62,11 @@ def get_agy_version() -> str:
 
 def _get_csrf_token() -> Optional[str]:
     """Retrieve CSRF token for the local language server if available."""
-    # 1. Environment variable
-    csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    # 1. Environment variable (including preserved Sidecar Desktop token)
+    csrf = (
+        os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+        or os.environ.get("FEISHU_DESKTOP_CSRF_TOKEN", "").strip()
+    )
     if csrf:
         return csrf
 
@@ -87,6 +90,24 @@ def _get_csrf_token() -> Optional[str]:
                                     return val
                 except Exception:
                     continue
+        except Exception:
+            pass
+    else:
+        # macOS fallback: inspect agy/antigravity command environment via `ps eww`
+        try:
+            out = subprocess.check_output(
+                ["ps", "eww", "-axo", "comm=,command="],
+                text=True,
+                timeout=3,
+                stderr=subprocess.DEVNULL,
+            )
+            for line in out.splitlines():
+                low = line.lower()
+                if "agy" not in low and "antigravity" not in low:
+                    continue
+                m = re.search(r"ANTIGRAVITY_CSRF_TOKEN=([^\s]+)", line)
+                if m:
+                    return m.group(1).strip()
         except Exception:
             pass
 

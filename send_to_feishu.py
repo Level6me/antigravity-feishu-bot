@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""通过飞书 Lark API 将本地文件发送到指定飞书会话（默认最近活跃会话）。
+"""通过飞书 Lark API 将本地文件或文本/卡片消息发送到指定飞书会话（默认最近活跃会话）。
 
 用法：
     python3 send_to_feishu.py <file_path> [chat_id] [--caption "说明文字"]
+    python3 send_to_feishu.py --text "进度更新..." [chat_id] [--title "桌面端同步"]
 
 示例：
     python3 send_to_feishu.py docs/README.md
     python3 send_to_feishu.py report.pdf oc_xxxx --caption "这是导出的验收报告"
-    python3 send_to_feishu.py speech.opus oc_xxxx   # 自动以原生语音条发送
+    python3 send_to_feishu.py speech.opus oc_xxxx
+    python3 send_to_feishu.py --text "已完成登录重构，请查收" --title "Antigravity 桌面端同步" oc_xxxx
 
 chat_id 省略时自动取数据库中最近活跃的会话。
 """
@@ -19,7 +21,7 @@ import argparse
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from database import get_db
-from lark_client import send_local_file_to_chat
+from lark_client import send_card_to_chat_sdk, send_local_file_to_chat, send_text_to_chat_sdk
 from multimodal import is_sensitive_upload_path, MAX_FILE_UPLOAD_BYTES
 
 
@@ -64,14 +66,47 @@ def send_file(file_path, chat_id=None, caption=None):
     return False, f"❌ 发送失败: {abs_path} -> {chat_id}"
 
 
+def send_message(text, chat_id=None, title=None):
+    """发送文本或卡片消息到飞书会话（供 Antigravity 桌面端回传进度）。"""
+    clean_text = (text or "").strip()
+    if not clean_text:
+        return False, "消息正文不能为空"
+    chat_id = chat_id or resolve_default_chat_id()
+    if not chat_id:
+        return False, "未找到目标会话，请显式传入 chat_id"
+
+    if title:
+        card = {
+            "config": {"wide_screen_mode": True},
+            "header": {
+                "title": {"tag": "plain_text", "content": str(title).strip()[:120]},
+                "template": "indigo",
+            },
+            "elements": [{"tag": "markdown", "content": clean_text[:12000]}],
+        }
+        ok = send_card_to_chat_sdk(chat_id, card)
+    else:
+        ok = send_text_to_chat_sdk(chat_id, clean_text)
+
+    if ok:
+        return True, f"✅ 已通过 Lark API 成功推送消息 -> {chat_id}"
+    return False, f"❌ 消息推送失败 -> {chat_id}"
+
+
 def main():
-    parser = argparse.ArgumentParser(description="使用飞书 Lark API 发送本地文件/语音到飞书会话")
-    parser.add_argument("file_path", help="要发送的本地文件路径")
+    parser = argparse.ArgumentParser(description="使用飞书 Lark API 发送本地文件、语音或文本/卡片到飞书会话")
+    parser.add_argument("target", help="本地文件路径；若传 --text 则此位置可传 chat_id")
     parser.add_argument("chat_id", nargs="?", default=None, help="目标会话 ID（省略则自动使用最近活跃会话）")
     parser.add_argument("--caption", default=None, help="可选：文件附带说明文字")
+    parser.add_argument("--text", default=None, help="发送纯文本或 Markdown 卡片内容（无需上传文件）")
+    parser.add_argument("--title", default=None, help="配合 --text 使用，指定卡片标题")
     args = parser.parse_args()
 
-    ok, msg = send_file(args.file_path, args.chat_id, args.caption)
+    if args.text is not None:
+        target_chat = args.chat_id or (args.target if args.target.startswith(("oc_", "ou_")) else None)
+        ok, msg = send_message(args.text, target_chat, title=args.title)
+    else:
+        ok, msg = send_file(args.target, args.chat_id, args.caption)
     print(f"[send_to_feishu] {msg}")
     sys.exit(0 if ok else 1)
 

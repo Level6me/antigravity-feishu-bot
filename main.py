@@ -8,12 +8,28 @@ import signal
 import sys
 import time
 
-# Ensure common user-local bin paths are available under PM2 / non-login shells
+# Ensure common user-local / Homebrew bin paths are available under PM2 / Sidecar / non-login shells
 _home = os.path.expanduser("~")
-os.environ["PATH"] += (
-    os.pathsep + os.path.join(_home, ".npm-global/bin")
-    + os.pathsep + os.path.join(_home, ".local/bin")
-)
+_extra_bins = [
+    os.path.join(_home, ".npm-global/bin"),
+    os.path.join(_home, ".local/bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+]
+for _eb in _extra_bins:
+    if _eb not in os.environ.get("PATH", "").split(os.pathsep):
+        os.environ["PATH"] = os.environ.get("PATH", "") + os.pathsep + _eb
+
+# When launched as an Antigravity Desktop Sidecar (`ANTIGRAVITY_EXECUTABLE_DATA_DIR` set),
+# preserve Desktop LS/CSRF/Project env vars in dedicated variables before stripping transient
+# CLI env vars so spawned `agy acp` subprocesses stay isolated while `/desktop` can reach Desktop LS.
+if os.environ.get("ANTIGRAVITY_EXECUTABLE_DATA_DIR"):
+    if os.environ.get("ANTIGRAVITY_LS_ADDRESS") and not os.environ.get("FEISHU_DESKTOP_LS_ADDRESS"):
+        os.environ["FEISHU_DESKTOP_LS_ADDRESS"] = os.environ["ANTIGRAVITY_LS_ADDRESS"]
+    if os.environ.get("ANTIGRAVITY_CSRF_TOKEN") and not os.environ.get("FEISHU_DESKTOP_CSRF_TOKEN"):
+        os.environ["FEISHU_DESKTOP_CSRF_TOKEN"] = os.environ["ANTIGRAVITY_CSRF_TOKEN"]
+    if os.environ.get("ANTIGRAVITY_PROJECT_ID") and not os.environ.get("FEISHU_DESKTOP_PROJECT_ID"):
+        os.environ["FEISHU_DESKTOP_PROJECT_ID"] = os.environ["ANTIGRAVITY_PROJECT_ID"]
 
 # Strip transient Antigravity CLI session env vars that may have been leaked into
 # PM2's saved environment if `pm2 restart --update-env` was run inside an agy session.

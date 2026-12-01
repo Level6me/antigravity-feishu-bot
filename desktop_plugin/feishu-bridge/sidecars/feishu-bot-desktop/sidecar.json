@@ -1,0 +1,7 @@
+{
+  "display_name": "Feishu Bot Desktop (Antigravity 2.0 Sidecar)",
+  "description": "在 Antigravity 2.0 桌面端后台托管运行 feishu-bot-desktop（与 CLI 版 feishu-bot-cli 共存，保留 ACP 流式卡片与双向接力）。",
+  "command": "/bin/bash",
+  "args": ["run_sidecar.sh"],
+  "restart_policy": "on-failure"
+}
