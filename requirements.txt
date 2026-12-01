@@ -13,4 +13,5 @@ SpeechRecognition>=3.10.0
 openpyxl>=3.1.0
 python-docx>=1.1.0
 python-pptx>=1.0.0
+qrcode>=7.4.2
 typesafe-sdk>=0.7.0

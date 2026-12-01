@@ -138,14 +138,7 @@ deploy_desktop_edition() {
         echo "   • 若留空跳过，桌面版将共享 .env（请勿同时运行两个同 AppID 实例以免争抢飞书消息）。"
         read -p "是否为桌面版单独配置 .env.desktop？[y/N]: " setup_desktop_env
         if [[ "$setup_desktop_env" =~ ^[Yy]$ ]]; then
-            read -p "👉 桌面版 FEISHU_APP_ID: " d_app_id
-            read -p "👉 桌面版 FEISHU_APP_SECRET: " d_app_secret
-            if [ -n "$d_app_id" ] && [ -n "$d_app_secret" ]; then
-                echo "FEISHU_APP_ID=$d_app_id" > .env.desktop
-                echo "FEISHU_APP_SECRET=$d_app_secret" >> .env.desktop
-                echo "FEISHU_BOT_FLAVOR=desktop" >> .env.desktop
-                echo "✅ .env.desktop 已生成。"
-            fi
+            configure_feishu_env_file ".env.desktop" "desktop" || true
         fi
     fi
 
@@ -380,34 +373,56 @@ else
 fi
 echo ""
 
-# --- 3. 交互式环境变量配置 ---
-configure_env=true
-if [ -f .env ]; then
-    read -p "⚠️ 检测到已存在 .env 配置文件，是否覆盖？[y/N]: " overwrite_env
-    if [[ ! "$overwrite_env" =~ ^[Yy]$ ]]; then
-        configure_env=false
-        echo "⏭️ 跳过环境变量配置，使用现有 .env 文件。"
+configure_feishu_env_file() {
+    local target_env="$1"
+    local flavor="${2:-}"
+    local py_cmd="python3"
+    if [ -x "venv/bin/python3" ]; then
+        py_cmd="venv/bin/python3"
     fi
-fi
 
-if [ "$configure_env" = true ]; then
     echo "------------------------------------------"
+    echo "🤖 请选择飞书机器人配置方式 (${target_env}):"
+    echo "   1) 📱 飞书扫码一键自动创建并配置机器人（推荐，自动生成 App ID/Secret 并开启机器人能力）"
+    echo "   2) ⌨️  手动输入已有的 FEISHU_APP_ID 和 FEISHU_APP_SECRET"
+    read -p "请选择 [1/2，默认 1]: " cfg_choice
+
+    if [ "$cfg_choice" != "2" ] && [ -f "tools/feishu_qr_onboard.py" ]; then
+        read -p "选择平台 [1=国内飞书 Feishu(默认) / 2=海外 Lark]: " dom_choice
+        local domain_arg="feishu"
+        if [ "$dom_choice" = "2" ]; then
+            domain_arg="lark"
+        fi
+        local flavor_args=()
+        if [ -n "$flavor" ]; then
+            flavor_args=("--flavor" "$flavor")
+        fi
+        if "$py_cmd" tools/feishu_qr_onboard.py --env-file "$target_env" --domain "$domain_arg" "${flavor_args[@]}"; then
+            return 0
+        fi
+        echo "⚠️ 扫码配置未完成，自动切换为手动输入模式："
+    fi
+
     echo "请输入飞书应用的配置信息 (可在飞书开发者后台获取):"
     read -p "👉 FEISHU_APP_ID (例: cli_a4...): " app_id
     read -p "👉 FEISHU_APP_SECRET: " app_secret
 
     if [ -z "$app_id" ] || [ -z "$app_secret" ]; then
-        echo "❌ APP_ID 或 APP_SECRET 不能为空，部署中断。"
-        exit 1
+        echo "❌ APP_ID 或 APP_SECRET 不能为空。"
+        return 1
     fi
 
-    echo "FEISHU_APP_ID=$app_id" > .env
-    echo "FEISHU_APP_SECRET=$app_secret" >> .env
-    echo "✅ .env 配置文件已成功生成。"
-fi
-echo ""
+    echo "FEISHU_APP_ID=$app_id" > "$target_env"
+    echo "FEISHU_APP_SECRET=$app_secret" >> "$target_env"
+    if [ -n "$flavor" ]; then
+        echo "FEISHU_BOT_FLAVOR=$flavor" >> "$target_env"
+    fi
+    chmod 600 "$target_env" 2>/dev/null || true
+    echo "✅ ${target_env} 配置文件已成功生成。"
+    return 0
+}
 
-# --- 4. 配置虚拟环境与依赖 ---
+# --- 3. 配置虚拟环境与依赖（置于扫码配置之前，确保 qrcode 依赖就绪） ---
 echo "📦 开始配置 Python 虚拟环境并安装依赖..."
 if [ ! -d "venv" ]; then
     if ! python3 -m venv venv; then
@@ -430,9 +445,24 @@ pip install --upgrade pip
 if [ -f requirements.txt ]; then
     pip install -r requirements.txt
 else
-    pip install lark-oapi
+    pip install lark-oapi qrcode
 fi
 echo "✅ 依赖安装完成。"
+echo ""
+
+# --- 4. 交互式 / 扫码配置飞书机器人凭据 ---
+configure_env=true
+if [ -f .env ]; then
+    read -p "⚠️ 检测到已存在 .env 配置文件，是否重新配置？[y/N]: " overwrite_env
+    if [[ ! "$overwrite_env" =~ ^[Yy]$ ]]; then
+        configure_env=false
+        echo "⏭️ 跳过环境变量配置，使用现有 .env 文件。"
+    fi
+fi
+
+if [ "$configure_env" = true ]; then
+    configure_feishu_env_file ".env" || exit 1
+fi
 echo ""
 
 # --- 5. 按版本启动并区分服务名 ---

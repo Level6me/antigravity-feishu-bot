@@ -241,6 +241,67 @@ class TestDesktopBidirectionalBridge(unittest.TestCase):
         self.assertEqual(res_desk.returncode, 0, res_desk.stderr)
         self.assertIn("判定模式  : desktop", res_desk.stdout)
 
+    def test_feishu_qr_onboarding_flow_and_env_writer(self) -> None:
+        from tools import feishu_qr_onboard
+
+        calls = []
+        poll_responses = [
+            (400, {"error": "authorization_pending", "code": 20094}),
+            (400, {"error": "slow_down"}),
+            (200, {
+                "client_id": "cli_qr_test_1234",
+                "client_secret": "sec_qr_test_5678",
+                "user_info": {"open_id": "ou_owner_999"},
+            }),
+        ]
+
+        def fake_post(url: str, params: dict):
+            calls.append((url, dict(params)))
+            action = params.get("action")
+            if action == "init":
+                return 200, {"nonce": "n-1", "supported_auth_methods": ["client_secret"]}
+            if action == "begin":
+                return 200, {
+                    "device_code": "dc-1",
+                    "user_code": "ABCD-1234",
+                    "verification_uri_complete": "https://accounts.feishu.cn/oauth/v1/app/registration?user_code=ABCD-1234",
+                    "expires_in": 300,
+                    "interval": 2,
+                }
+            return poll_responses.pop(0)
+
+        printed = []
+        slept = []
+        creds = feishu_qr_onboard.run_qr_registration(
+            domain="feishu",
+            timeout_seconds=60,
+            post_fn=fake_post,
+            sleep_fn=lambda s: slept.append(s),
+            qr_printer=lambda url, code, dom: printed.append((url, code, dom)),
+        )
+        self.assertEqual(creds["app_id"], "cli_qr_test_1234")
+        self.assertEqual(creds["app_secret"], "sec_qr_test_5678")
+        self.assertEqual(creds["open_id"], "ou_owner_999")
+        self.assertEqual(len(printed), 1)
+        # slow_down increases polling interval from 2 to 7
+        self.assertEqual(slept, [2, 2, 7])
+
+        # Verify QR rendering produces non-empty block matrix when qrcode is available
+        qr_text = feishu_qr_onboard.render_qr_terminal("https://accounts.feishu.cn/test")
+        self.assertTrue(len(qr_text) > 0)
+
+        # Verify atomic env file writer preserves unrelated keys and updates credentials
+        env_path = os.path.join(self.tmp.name, ".env.desktop")
+        with open(env_path, "w", encoding="utf-8") as f:
+            f.write("WORKSPACE_ROOT=/tmp\nFEISHU_APP_ID=old\n")
+        feishu_qr_onboard.write_env_credentials(env_path, "cli_qr_test_1234", "sec_qr_test_5678", flavor="desktop")
+        with open(env_path, "r", encoding="utf-8") as f:
+            content = f.read()
+        self.assertIn("WORKSPACE_ROOT=/tmp", content)
+        self.assertIn("FEISHU_APP_ID=cli_qr_test_1234", content)
+        self.assertIn("FEISHU_APP_SECRET=sec_qr_test_5678", content)
+        self.assertIn("FEISHU_BOT_FLAVOR=desktop", content)
+
 
 if __name__ == "__main__":
     unittest.main()
