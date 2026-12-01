@@ -560,11 +560,13 @@ def send_reply_sdk(message_id, reply_text):
 
 @with_retry(max_retries=1)
 def send_interactive_card_sdk(message_id, card_content):
+    from cards.common import ensure_card_update_multi
+    effective_card = ensure_card_update_multi(card_content)
     req = ReplyMessageRequest.builder() \
         .message_id(message_id) \
         .request_body(ReplyMessageRequestBody.builder() \
             .msg_type("interactive") \
-            .content(_compact_json(card_content)) \
+            .content(_compact_json(effective_card)) \
             .build()) \
         .build()
     resp = api_client.im.v1.message.reply(req)
@@ -661,12 +663,14 @@ def download_message_resource_sdk(message_id, file_key, resource_type, output_pa
 @with_retry(max_retries=1)
 def send_card_to_chat_sdk(chat_id, card_content):
     """Send an interactive card as a NEW message to a chat (not a reply)."""
+    from cards.common import ensure_card_update_multi
+    effective_card = ensure_card_update_multi(card_content)
     req = CreateMessageRequest.builder() \
         .receive_id_type("chat_id") \
         .request_body(CreateMessageRequestBody.builder()
             .receive_id(chat_id)
             .msg_type("interactive")
-            .content(_compact_json(card_content))
+            .content(_compact_json(effective_card))
             .build()) \
         .build()
     resp = api_client.im.v1.message.create(req)

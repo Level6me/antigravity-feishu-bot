@@ -1,7 +1,9 @@
 """Admin auth-management card actions (extracted from card_actions.py)."""
 
 import asyncio
+from collections import OrderedDict
 from concurrent.futures import TimeoutError as FuturesTimeoutError
+import threading
 
 from lark_oapi.event.callback.model.p2_card_action_trigger import P2CardActionTriggerResponse
 
@@ -17,11 +19,31 @@ _AUTH_ACTIONS = (
     "user_action", "user_page", "user_edit", "user_set_tier", "user_edit_cancel",
 )
 
+_CARD_PAGE_LOCK = threading.Lock()
+_CARD_PAGE_STATE: OrderedDict[str, tuple[int, int]] = OrderedDict()
+_CARD_PAGE_SEQ = 0
+
+
+def _record_card_page(card_message_id: str, page: int) -> int:
+    """Record latest page generation for a user-panel card to prevent stale async patch overwrites."""
+    global _CARD_PAGE_SEQ
+    if not card_message_id:
+        return 0
+    with _CARD_PAGE_LOCK:
+        _CARD_PAGE_SEQ += 1
+        seq = _CARD_PAGE_SEQ
+        _CARD_PAGE_STATE[card_message_id] = (seq, max(1, int(page or 1)))
+        _CARD_PAGE_STATE.move_to_end(card_message_id)
+        while len(_CARD_PAGE_STATE) > 512:
+            _CARD_PAGE_STATE.popitem(last=False)
+        return seq
+
 
 def _schedule_bg_name_patch(card_message_id: str, sessions: list, page: int = 1):
     """Refresh missing Feishu display names in background without blocking initial/callback card render."""
     if not card_message_id:
         return
+    expected_seq = _record_card_page(card_message_id, page)
     needs_lookup = any(
         not (s.get("display_name") or "").strip() or str(s.get("display_name", "")).startswith("oc_")
         for s in (sessions or [])
@@ -41,6 +63,10 @@ def _schedule_bg_name_patch(card_message_id: str, sessions: list, page: int = 1)
         fresh = list_auth_sessions()
         after_names = {s.get("chat_id"): s.get("display_name") for s in fresh}
         if after_names != before_names:
+            with _CARD_PAGE_LOCK:
+                cur_state = _CARD_PAGE_STATE.get(card_message_id)
+            if cur_state is not None and cur_state[0] != expected_seq:
+                return
             await asyncio.get_running_loop().run_in_executor(
                 None,
                 lambda: patch_interactive_card_sdk(
@@ -181,6 +207,7 @@ def _dispatch_auth_action(action_value, action, chat_id, card_message_id):
 
         async def do_edit():
             from database import get_auth_session
+            _record_card_page(card_message_id, 0)
             sess = await asyncio.to_thread(get_auth_session, target_chat) or {"chat_id": target_chat}
             await asyncio.get_running_loop().run_in_executor(
                 None,
@@ -220,6 +247,8 @@ def _dispatch_auth_action(action_value, action, chat_id, card_message_id):
             page = 1
         if not (app_state.main_loop and app_state.main_loop.is_running()):
             return P2CardActionTriggerResponse({"toast": {"type": "error", "content": "事件循环未就绪，请稍后重试"}})
+
+        _record_card_page(card_message_id, page)
 
         async def _build_page():
             from database import list_auth_sessions

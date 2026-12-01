@@ -670,6 +670,58 @@ class TestCardActionReliability(unittest.TestCase):
             app_state.main_loop = prev_loop
             harness.stop()
 
+    def test_pagination_sets_update_multi_and_stale_bg_name_patch_is_suppressed(self):
+        from cards.common import adapt_card_for_message, ensure_card_update_multi
+        from handlers import auth_actions, card_actions
+
+        # 1. Card 1.0 adaptation & ensure_card_update_multi always enable shared update_multi=True
+        v1 = {"config": {"wide_screen_mode": True}, "elements": [{"tag": "markdown", "content": "hi"}]}
+        ensured = ensure_card_update_multi(v1)
+        self.assertTrue(ensured["config"]["update_multi"])
+        self.assertNotIn("update_multi", v1["config"])
+        adapted = adapt_card_for_message(v1, message_id="om_unknown_msg")
+        self.assertTrue(adapted["config"]["update_multi"])
+
+        # 2. Pagination callbacks (e.g., page 2 -> page 3) emit update_multi=True directly in sync card response
+        harness = _BackgroundLoopHarness()
+        loop = harness.start()
+        prev_loop = app_state.main_loop
+        app_state.main_loop = loop
+        try:
+            notes_20 = [f"笔记 {i}" for i in range(1, 21)]
+            evt_p3 = _make_card_event({"action": "note_page", "page": 3}, message_id="om_note_pag")
+            with patch.object(card_actions, "ALLOWED_USERS", []), \
+                 patch.object(card_actions, "ALLOWED_CHATS", []), \
+                 patch.object(card_actions, "get_role", return_value="admin"), \
+                 patch.object(card_actions, "is_admin", return_value=True), \
+                 patch.object(card_actions, "get_session_async", new=AsyncMock(return_value={"notes": notes_20})):
+                resp = card_actions.do_p2_card_action_trigger(evt_p3)
+                self.assertIsNotNone(resp.card)
+                self.assertTrue(resp.card.data["config"]["update_multi"])
+                card_str = json.dumps(resp.card.data, ensure_ascii=False)
+                self.assertIn("第 3/3 页", card_str)
+
+            # 3. Stale page-1 background name patch must abort if user already flipped to page 2/3
+            sessions_stub = [
+                {"chat_id": "oc_1", "display_name": "", "role": "user", "scopes": []},
+            ]
+
+            async def _run_stale_check():
+                with patch("utils.auth.start_display_name_refresh", return_value=asyncio.sleep(0.05)), \
+                     patch("database.list_auth_sessions", return_value=[{"chat_id": "oc_1", "display_name": "张三", "role": "user", "scopes": []}]), \
+                     patch("handlers.auth_actions.patch_interactive_card_sdk") as mock_patch:
+                    auth_actions._schedule_bg_name_patch("om_user_pag", sessions_stub, page=1)
+                    # User flips to page 2 before background lookup completes
+                    auth_actions._record_card_page("om_user_pag", 2)
+                    await asyncio.sleep(0.12)
+                    mock_patch.assert_not_called()
+
+            fut = asyncio.run_coroutine_threadsafe(_run_stale_check(), loop)
+            fut.result(timeout=3.0)
+        finally:
+            app_state.main_loop = prev_loop
+            harness.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -339,12 +339,33 @@ def convert_card_v1_to_v2(
     return result
 
 
+def ensure_card_update_multi(card: dict) -> dict:
+    """Ensure interactive cards enable `update_multi=True` so callback page flips persist cleanly.
+
+    Without `update_multi=True`, Feishu Card 1.0 callback responses only apply a transient per-user
+    overlay while the underlying IM message remains on page 1, causing page 2 -> 3 transitions to
+    briefly flash back to page 1 before rendering page 3.
+    """
+    if not isinstance(card, dict):
+        return card
+    cfg = card.get("config")
+    if isinstance(cfg, dict) and cfg.get("update_multi") is True:
+        return card
+    copied = dict(card)
+    new_cfg = dict(cfg) if isinstance(cfg, dict) else {}
+    new_cfg["update_multi"] = True
+    copied["config"] = new_cfg
+    return copied
+
+
 def adapt_card_for_message(card: dict, message_id: str = "", force_v2: bool = False) -> dict:
-    """Ensure a card payload matches the target message's schema (upgrade V1 -> V2 when needed)."""
+    """Ensure a card payload matches the target message's schema (upgrade V1 -> V2 when needed)
+    and enables `update_multi=True` for glitch-free shared card updates.
+    """
     if not isinstance(card, dict):
         return card
     if card.get("schema") == "2.0":
-        return card
+        return ensure_card_update_multi(card)
     is_v2 = bool(force_v2)
     if not is_v2 and message_id:
         try:
@@ -354,4 +375,4 @@ def adapt_card_for_message(card: dict, message_id: str = "", force_v2: bool = Fa
             is_v2 = False
     if is_v2:
         return convert_card_v1_to_v2(card, stream_element_id="", streaming_mode=False)
-    return card
+    return ensure_card_update_multi(card)
