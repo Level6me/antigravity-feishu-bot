@@ -241,6 +241,21 @@ class TestDesktopBidirectionalBridge(unittest.TestCase):
         self.assertEqual(res_desk.returncode, 0, res_desk.stderr)
         self.assertIn("判定模式  : desktop", res_desk.stdout)
 
+        # Test 4: Verify is_python_ge_310 helper skips 3.9 and accepts current >=3.10
+        fake_py39 = os.path.join(self.tmp.name, "python3_fake39")
+        with open(fake_py39, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\nexit 1\n")
+        os.chmod(fake_py39, 0o755)
+        probe_cmd = (
+            f"source <(sed -n '/^is_python_ge_310()/,/^}}/p' {install_sh}); "
+            f"is_python_ge_310 '{fake_py39}' && echo BAD || echo SKIP39; "
+            f"is_python_ge_310 '{sys.executable}' && echo OK310"
+        )
+        res_py = subprocess.run(["bash", "-c", probe_cmd], capture_output=True, text=True, timeout=5)
+        self.assertEqual(res_py.returncode, 0, res_py.stderr)
+        self.assertIn("SKIP39", res_py.stdout)
+        self.assertIn("OK310", res_py.stdout)
+
     def test_feishu_qr_onboarding_flow_and_env_writer(self) -> None:
         from tools import feishu_qr_onboard
 

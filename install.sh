@@ -319,10 +319,72 @@ else
     fi
 fi
 
-if ! command -v python3 &> /dev/null; then
-    echo "❌ 错误: 未检测到 python3，请先安装 Python 3.10+"
+PYTHON_BIN=""
+
+is_python_ge_310() {
+    local py="$1"
+    [ -n "$py" ] && [ -x "$py" ] && "$py" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1
+}
+
+resolve_python310_plus() {
+    PYTHON_BIN=""
+    local candidates=()
+    if [ -n "${POSTER_PYTHON_BIN:-}" ]; then
+        candidates+=("$POSTER_PYTHON_BIN")
+    fi
+    for cmd in python3.12 python3.11 python3.13 python3.10 python3; do
+        if command -v "$cmd" >/dev/null 2>&1; then
+            candidates+=("$(command -v "$cmd")")
+        fi
+    done
+    candidates+=(
+        "/opt/homebrew/bin/python3.12"
+        "/opt/homebrew/bin/python3.11"
+        "/opt/homebrew/bin/python3.13"
+        "/opt/homebrew/bin/python3"
+        "/opt/homebrew/opt/python@3.12/bin/python3.12"
+        "/opt/homebrew/opt/python@3.11/bin/python3.11"
+        "/opt/homebrew/opt/python@3.13/bin/python3.13"
+        "/usr/local/bin/python3.12"
+        "/usr/local/bin/python3.11"
+        "/usr/local/bin/python3.13"
+        "/usr/local/bin/python3"
+        "/Library/Frameworks/Python.framework/Versions/3.12/bin/python3"
+        "/Library/Frameworks/Python.framework/Versions/3.11/bin/python3"
+        "/Library/Frameworks/Python.framework/Versions/3.13/bin/python3"
+        "/Library/Frameworks/Python.framework/Versions/3.10/bin/python3"
+        "$HOME/.pyenv/shims/python3"
+        "$HOME/miniconda3/bin/python3"
+        "$HOME/anaconda3/bin/python3"
+        "/opt/anaconda3/bin/python3"
+    )
+    for c in "${candidates[@]}"; do
+        if is_python_ge_310 "$c"; then
+            PYTHON_BIN="$c"
+            return 0
+        fi
+    done
+    return 1
+}
+
+if ! resolve_python310_plus; then
+    echo "⚠️ 未检测到 Python 3.10+（macOS 系统自带 /usr/bin/python3 通常为 3.9，无法安装 pydantic/typesafe-sdk 等依赖）。"
+    if [ "$OS_NAME" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
+        echo "⬇️ 正在通过 Homebrew 自动安装 python@3.12..."
+        brew install python@3.12
+        resolve_python310_plus || true
+    elif [ "$OS_NAME" != "Darwin" ] && command -v apt-get >/dev/null 2>&1; then
+        echo "⬇️ 正在尝试通过 apt-get 安装 Python 3.12..."
+        sudo apt-get update && sudo apt-get install -y python3.12 python3.12-venv || true
+        resolve_python310_plus || true
+    fi
+fi
+
+if [ -z "$PYTHON_BIN" ]; then
+    echo "❌ 错误: 未检测到 Python 3.10+。请先安装 Python 3.10/3.11/3.12（macOS 推荐: brew install python@3.12）后重试。"
     exit 1
 fi
+echo "🐍 使用 Python: $PYTHON_BIN ($("$PYTHON_BIN" --version 2>&1))"
 
 if ! command -v pm2 &> /dev/null; then
     echo "⚠️ 未检测到 pm2，准备尝试自动安装 Node.js / npm / pm2..."
@@ -376,8 +438,8 @@ echo ""
 configure_feishu_env_file() {
     local target_env="$1"
     local flavor="${2:-}"
-    local py_cmd="python3"
-    if [ -x "venv/bin/python3" ]; then
+    local py_cmd="${PYTHON_BIN:-python3}"
+    if [ -x "venv/bin/python3" ] && is_python_ge_310 "venv/bin/python3"; then
         py_cmd="venv/bin/python3"
     fi
 
@@ -439,14 +501,18 @@ echo ""
 
 # --- 4. 配置虚拟环境与依赖（含多镜像源自动回退） ---
 echo "📦 开始配置 Python 虚拟环境并安装依赖..."
+if [ -d "venv" ] && ! is_python_ge_310 "venv/bin/python3"; then
+    echo "⚠️ 检测到已有 venv 使用的是低于 3.10 的 Python，正在自动重建为 ${PYTHON_BIN}..."
+    rm -rf venv
+fi
 if [ ! -d "venv" ]; then
-    if ! python3 -m venv venv; then
+    if ! "$PYTHON_BIN" -m venv venv; then
         if [ "$OS_NAME" != "Darwin" ] && command -v apt-get &> /dev/null; then
             sudo apt-get update
             sudo apt-get install -y python3-venv python3.12-venv || true
-            python3 -m venv venv || { echo "❌ 创建 venv 失败"; exit 1; }
+            "$PYTHON_BIN" -m venv venv || { echo "❌ 创建 venv 失败"; exit 1; }
         else
-            echo "❌ 错误: 无法创建 Python 虚拟环境，请手动检查 python3 -m venv。"
+            echo "❌ 错误: 无法创建 Python 虚拟环境，请手动检查 ${PYTHON_BIN} -m venv。"
             exit 1
         fi
     fi
