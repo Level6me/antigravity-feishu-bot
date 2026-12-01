@@ -18,6 +18,7 @@ import os
 import re
 import ssl
 import subprocess
+import threading
 import time
 from typing import Optional
 import urllib.request
@@ -25,6 +26,7 @@ import urllib.request
 from config import get_antigravity_home, get_oauth_token_path
 from logger import log
 
+_CACHE_LOCK = threading.RLock()
 _PORT_CACHE = None  # (timestamp, port)
 _PORT_CACHE_TTL = 300
 _AGY_VERSION_CACHE = None
@@ -69,6 +71,15 @@ def _get_csrf_token() -> Optional[str]:
     )
     if csrf:
         return csrf
+
+    # 1b. Persisted Sidecar Desktop LS runtime metadata file (when running outside Sidecar process)
+    try:
+        from utils.desktop_bridge import resolve_desktop_ls_credentials
+        _, rt_csrf = resolve_desktop_ls_credentials()
+        if rt_csrf:
+            return rt_csrf
+    except Exception:
+        pass
 
     # 2. Inspect /proc/<pid>/environ for running agy process
     if os.path.isdir("/proc"):
@@ -200,7 +211,7 @@ def _discover_linux_proc():
 
 
 def _discover_lsof():
-    """Fallback: lsof LISTEN scan filtered by agy process name (macOS/Linux)."""
+    """Fallback: lsof LISTEN scan filtered by agy / language_server process names (macOS/Linux)."""
     candidate_ports = set()
     try:
         out = subprocess.check_output(
@@ -213,7 +224,10 @@ def _discover_lsof():
             parts = line.split()
             if len(parts) >= 9:
                 comm = parts[0].lower()
-                if comm not in ("agy", "antigravity"):
+                if not (
+                    comm in ("agy", "antigravity")
+                    or comm.startswith(("antigrav", "language_"))
+                ):
                     continue
                 m = re.search(r"127\.0\.0\.1:(\d+)|localhost:(\d+)|\[::1\]:(\d+)", parts[8])
                 if m:
@@ -228,14 +242,25 @@ def discover_lsp_port():
     """Discover the local agy LSP port, cached for 5 minutes."""
     global _PORT_CACHE
     now = time.time()
-    if _PORT_CACHE and now - _PORT_CACHE[0] < _PORT_CACHE_TTL:
-        return _PORT_CACHE[1]
+    with _CACHE_LOCK:
+        if _PORT_CACHE and now - _PORT_CACHE[0] < _PORT_CACHE_TTL:
+            return _PORT_CACHE[1]
 
     port = None
-    # 1. explicit env override or LS address
-    env_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    # 1. explicit env override or LS address (including persisted Sidecar LS runtime metadata)
+    env_addr = (
+        os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+        or os.environ.get("FEISHU_DESKTOP_LS_ADDRESS", "").strip()
+    )
+    if not env_addr:
+        try:
+            from utils.desktop_bridge import resolve_desktop_ls_credentials
+            env_addr, _ = resolve_desktop_ls_credentials()
+        except Exception:
+            env_addr = ""
     if env_addr:
-        parts = env_addr.split(":")
+        clean_addr = re.sub(r"^https?://", "", env_addr).strip()
+        parts = clean_addr.split(":")
         if len(parts) == 2 and parts[1].isdigit():
             port = int(parts[1])
 
@@ -268,7 +293,8 @@ def discover_lsp_port():
         if ports:
             port = min(ports)
 
-    _PORT_CACHE = (now, port)
+    with _CACHE_LOCK:
+        _PORT_CACHE = (now, port)
     return port
 
 
@@ -366,8 +392,9 @@ def _merge_quota_responses(primary, secondary):
 
 def get_cached_quota_snapshot(max_age: float = 120.0) -> Optional[dict]:
     """Return in-memory cached quota dict without any I/O if fresher than max_age seconds."""
-    cached = _QUOTA_RESULT_CACHE.get("data")
-    ts = float(_QUOTA_RESULT_CACHE.get("ts") or 0.0)
+    with _CACHE_LOCK:
+        cached = _QUOTA_RESULT_CACHE.get("data")
+        ts = float(_QUOTA_RESULT_CACHE.get("ts") or 0.0)
     if cached and (time.time() - ts) <= max_age:
         return cached
     return None
@@ -395,8 +422,9 @@ def fetch_quota(force_refresh: bool = False):
     """
     global _PORT_CACHE
     now = time.time()
-    if not force_refresh and _QUOTA_RESULT_CACHE["data"] and (now - _QUOTA_RESULT_CACHE["ts"]) < _QUOTA_RESULT_CACHE_TTL:
-        return _QUOTA_RESULT_CACHE["data"]
+    with _CACHE_LOCK:
+        if not force_refresh and _QUOTA_RESULT_CACHE["data"] and (now - _QUOTA_RESULT_CACHE["ts"]) < _QUOTA_RESULT_CACHE_TTL:
+            return _QUOTA_RESULT_CACHE["data"]
 
     local_data = None
     port = discover_lsp_port()
@@ -407,11 +435,13 @@ def fetch_quota(force_refresh: bool = False):
             has_argon = any("argon" in g.get("displayName", "").lower() for g in groups if isinstance(g, dict))
             # If local probe returned Gemini, 3P, and Argon groups, it is complete
             if len(groups) >= 3 or (len(groups) >= 2 and has_argon):
-                _QUOTA_RESULT_CACHE["data"] = local_data
-                _QUOTA_RESULT_CACHE["ts"] = time.time()
+                with _CACHE_LOCK:
+                    _QUOTA_RESULT_CACHE["data"] = local_data
+                    _QUOTA_RESULT_CACHE["ts"] = time.time()
                 return local_data
         else:
-            _PORT_CACHE = None
+            with _CACHE_LOCK:
+                _PORT_CACHE = None
 
     remote_data = _fetch_remote_fallback()
     if not local_data:
@@ -422,8 +452,9 @@ def fetch_quota(force_refresh: bool = False):
         final_res = _merge_quota_responses(local_data, remote_data)
 
     if final_res:
-        _QUOTA_RESULT_CACHE["data"] = final_res
-        _QUOTA_RESULT_CACHE["ts"] = time.time()
+        with _CACHE_LOCK:
+            _QUOTA_RESULT_CACHE["data"] = final_res
+            _QUOTA_RESULT_CACHE["ts"] = time.time()
     return final_res
 
 

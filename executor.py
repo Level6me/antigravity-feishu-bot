@@ -143,23 +143,40 @@ def _get_process_tree_status(root_pid: int) -> dict:
                     ["ps", "-axo", "pid,ppid,state,comm,time,args"],
                     text=True, timeout=3
                 ).strip()
+                time_token_re = re.compile(r"\s((?:\d+-)?\d{1,3}:\d{2}(?::\d{2})?(?:\.\d+)?)\s+(.*)$")
                 for line in out.splitlines()[1:]:
-                    parts = line.split(None, 5)
-                    if len(parts) >= 5:
-                        try:
-                            p = int(parts[0])
-                            pp = int(parts[1])
-                            state = parts[2]
+                    stripped_line = line.strip()
+                    if not stripped_line:
+                        continue
+                    head_parts = stripped_line.split(None, 3)
+                    if len(head_parts) < 4:
+                        continue
+                    try:
+                        p = int(head_parts[0])
+                        pp = int(head_parts[1])
+                        state = head_parts[2]
+                        rest = head_parts[3]
+                        tm = time_token_re.search(rest)
+                        if tm:
+                            comm_raw = rest[:tm.start()].strip()
+                            t_raw = tm.group(1).strip()
+                            raw_args = tm.group(2).strip()
+                            c = os.path.basename(comm_raw) or comm_raw
+                            t = _parse_cputime(t_raw)
+                        else:
+                            parts = stripped_line.split(None, 5)
+                            if len(parts) < 5:
+                                continue
                             c = os.path.basename(parts[3])
                             t = _parse_cputime(parts[4])
                             raw_args = parts[5] if len(parts) > 5 else c
-                            children_map.setdefault(pp, []).append(p)
-                            proc_info_map[p] = {
-                                "pid": p, "ppid": pp, "state": state, "wchan": "",
-                                "comm": c, "cputime": t, "args": raw_args
-                            }
-                        except (ValueError, TypeError):
-                            continue
+                        children_map.setdefault(pp, []).append(p)
+                        proc_info_map[p] = {
+                            "pid": p, "ppid": pp, "state": state, "wchan": "",
+                            "comm": c, "cputime": t, "args": raw_args or c
+                        }
+                    except (ValueError, TypeError):
+                        continue
             else:
                 out = subprocess.check_output(
                     ["ps", "-eo", "pid,ppid,state,wchan:20,comm,cputime,args"],

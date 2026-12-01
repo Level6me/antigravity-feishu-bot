@@ -591,7 +591,7 @@ class AcpPersistentSession:
 
             await self._initialize_and_open_session(cwd_dir or os.getcwd())
             self._session_ready = True
-        except Exception:
+        except BaseException:
             await self._terminate_process_only()
             raise
         finally:
@@ -932,22 +932,33 @@ class AcpPersistentSession:
     async def _read_stdout_loop(self):
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         buf = ""
+        dropping_oversized_line = False
         _MAX_STDOUT_LINE_BUF = 16 * 1024 * 1024
         try:
             while self.process and self.process.stdout:
                 chunk = await self.process.stdout.read(8192)
                 if not chunk:
                     tail = decoder.decode(b"", final=True)
-                    if tail:
+                    if tail and not dropping_oversized_line:
                         buf += tail
                     break
                 buf += decoder.decode(chunk)
+                if dropping_oversized_line:
+                    if "\n" not in buf:
+                        buf = ""
+                        continue
+                    _, buf = buf.split("\n", 1)
+                    dropping_oversized_line = False
                 if len(buf) > _MAX_STDOUT_LINE_BUF and "\n" not in buf:
                     log.warning(f"[ACP] Dropping oversized single-line stdout buffer ({len(buf)} bytes) for {self.chat_id}")
                     buf = ""
+                    dropping_oversized_line = True
                     continue
                 while "\n" in buf:
                     line, buf = buf.split("\n", 1)
+                    if dropping_oversized_line:
+                        dropping_oversized_line = False
+                        continue
                     line = line.strip()
                     if not line:
                         continue

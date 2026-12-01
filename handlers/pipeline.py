@@ -488,9 +488,16 @@ async def _process_single_task(chat_id, task):
     adaptive_tier = evaluate_adaptive_tier(decision)
 
     if adaptive_tier:
+        _had_base_model = "base_model" in session_data
+        _orig_model_before_turn = session_data.get("base_model") or session_data.get("model", "")
+        _orig_effort_before_turn = session_data.get("reasoning_effort", "medium")
         session_data["typesafe_adaptive_tier"] = adaptive_tier
-        base_model = session_data.get("base_model") or session_data.get("model", "")
+        base_model = _orig_model_before_turn
         session_data["base_model"] = base_model
+        session_data["_ephemeral_adaptive_active"] = True
+        session_data["_ephemeral_base_model"] = base_model
+        session_data["_ephemeral_base_effort"] = _orig_effort_before_turn
+        session_data["_ephemeral_had_base_model"] = _had_base_model
         session_data["model"] = resolve_adaptive_model(
             base_model, adaptive_tier, complexity_score=decision.complexity_score
         )
@@ -498,6 +505,10 @@ async def _process_single_task(chat_id, task):
             session_data["model"], adaptive_tier.lower()
         )
     else:
+        session_data.pop("_ephemeral_adaptive_active", None)
+        session_data.pop("_ephemeral_base_model", None)
+        session_data.pop("_ephemeral_base_effort", None)
+        session_data.pop("_ephemeral_had_base_model", None)
         session_data.pop("typesafe_adaptive_tier", None)
         if "base_model" in session_data:
             session_data["model"] = session_data["base_model"]
@@ -744,10 +755,9 @@ async def _process_single_task(chat_id, task):
         elif session_data.get("_relay_handoff_context"):
             relay_handoff_context = session_data.get("_relay_handoff_context", "")
 
-        # Optional auto-pull from linked Antigravity Desktop conversation
+        # Optional auto-pull from linked Antigravity Desktop conversation (append cleanly even if CLI relay fired)
         if (
-            not relay_handoff_context
-            and session_data.get("desktop_auto_pull")
+            session_data.get("desktop_auto_pull")
             and isinstance(session_data.get("desktop_handoff"), dict)
             and session_data["desktop_handoff"].get("desktop_conv_id")
         ):
@@ -757,7 +767,10 @@ async def _process_single_task(chat_id, task):
                 lambda: pull_from_desktop(chat_id, session_data, only_if_newer=True),
             )
             if pull_res.get("has_updates") and pull_res.get("handoff_context"):
-                relay_handoff_context = pull_res["handoff_context"]
+                if relay_handoff_context:
+                    relay_handoff_context = f"{relay_handoff_context}\n\n{pull_res['handoff_context']}"
+                else:
+                    relay_handoff_context = pull_res["handoff_context"]
                 await save_session_async(chat_id, session_data)
     except Exception as e:
         log.warning(f"[Pipeline] Proactive session relay check failed: {e}")
@@ -1108,10 +1121,14 @@ async def _process_single_task(chat_id, task):
     # Restore configured baseline model on session_data after the turn finishes so post-turn
     # saves (e.g. pause/done reaction cleanup) never persist an ephemeral adaptive tier to DB.
     if adaptive_tier and session_data.get("base_model"):
-        session_data["model"] = session_data["base_model"]
+        session_data["model"] = session_data.get("_ephemeral_base_model") or session_data["base_model"]
         session_data["reasoning_effort"] = infer_effort_from_model(
-            session_data["base_model"], session_data.get("reasoning_effort", "medium")
+            session_data["model"], session_data.get("_ephemeral_base_effort", session_data.get("reasoning_effort", "medium"))
         )
+    session_data.pop("_ephemeral_adaptive_active", None)
+    session_data.pop("_ephemeral_base_model", None)
+    session_data.pop("_ephemeral_base_effort", None)
+    session_data.pop("_ephemeral_had_base_model", None)
 
     # Update HMDM Markov dialog state post-turn
     try:

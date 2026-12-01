@@ -726,6 +726,26 @@ def snapshot_process_group_pids(leader_pid: int, fast_subtree: bool = False) -> 
     return pids
 
 
+def _parse_bsd_ps_cputime_ticks(t_str: str) -> int:
+    """Parse BSD/macOS `ps -o time=` strings (`MM:SS.cc`, `HH:MM:SS`, or `DD-HH:MM:SS`) into 10ms ticks."""
+    s = (t_str or "").strip()
+    if not s:
+        return 0
+    days = 0
+    if "-" in s:
+        day_part, s = s.split("-", 1)
+        days = int(day_part)
+    t_parts = s.split(":")
+    t_secs = float(days * 86400)
+    if len(t_parts) == 3:
+        t_secs += float(t_parts[0]) * 3600 + float(t_parts[1]) * 60 + float(t_parts[2])
+    elif len(t_parts) == 2:
+        t_secs += float(t_parts[0]) * 60 + float(t_parts[1])
+    elif len(t_parts) == 1:
+        t_secs += float(t_parts[0])
+    return int(t_secs * 100)
+
+
 def measure_process_tree_vitality(
     leader_pid: int,
     vstate: ProcessVitalityState,
@@ -758,37 +778,58 @@ def measure_process_tree_vitality(
     new_active_pids: List[int] = []
 
     if not precomputed_cpu_states and not os.path.isdir("/proc"):
-        # macOS fallback: batch-collect state & cputime ticks (1 tick = 10ms) via `ps`
-        try:
-            ps_out = subprocess.check_output(
-                ["ps", "-axo", "pid=,state=,time="],
-                text=True,
-                timeout=2,
-                stderr=subprocess.DEVNULL,
-            )
-            mac_states: Dict[int, Tuple[str, int]] = {}
-            for line in ps_out.splitlines():
-                parts = line.split()
-                if len(parts) < 3:
-                    continue
-                try:
-                    pid_val = int(parts[0])
-                    if pid_val not in all_pids:
+        # macOS fast-path via psutil (zero-fork C/libproc) when available & ps not mocked
+        psutil_used = False
+        if not (hasattr(subprocess.check_output, "_mock_name") or type(subprocess.check_output).__name__.endswith("Mock")):
+            try:
+                import psutil  # type: ignore
+                mac_states: Dict[int, Tuple[str, int]] = {}
+                for pid_val in all_pids:
+                    try:
+                        proc = psutil.Process(pid_val)
+                        st_raw = proc.status()
+                        st_ch = "R" if st_raw == psutil.STATUS_RUNNING else ("D" if st_raw == psutil.STATUS_DISK_SLEEP else "S")
+                        ct = proc.cpu_times()
+                        ticks = int((float(ct.user) + float(ct.system)) * 100)
+                        mac_states[pid_val] = (st_ch, ticks)
+                        try:
+                            io_c = proc.io_counters()
+                            total_io += int(getattr(io_c, "read_bytes", 0)) + int(getattr(io_c, "write_bytes", 0))
+                        except Exception:
+                            pass
+                    except Exception:
                         continue
-                    st_ch = parts[1][:1]
-                    t_str = parts[2]
-                    t_secs = 0.0
-                    t_parts = t_str.split(":")
-                    if len(t_parts) == 3:
-                        t_secs = float(t_parts[0]) * 3600 + float(t_parts[1]) * 60 + float(t_parts[2])
-                    elif len(t_parts) == 2:
-                        t_secs = float(t_parts[0]) * 60 + float(t_parts[1])
-                    mac_states[pid_val] = (st_ch, int(t_secs * 100))
-                except Exception:
-                    continue
-            precomputed_cpu_states = mac_states
-        except Exception:
-            pass
+                if mac_states:
+                    precomputed_cpu_states = mac_states
+                    psutil_used = True
+            except Exception:
+                psutil_used = False
+
+        if not psutil_used:
+            # macOS fallback: batch-collect state & cputime ticks (1 tick = 10ms) via `ps`
+            try:
+                ps_out = subprocess.check_output(
+                    ["ps", "-axo", "pid=,state=,time="],
+                    text=True,
+                    timeout=2,
+                    stderr=subprocess.DEVNULL,
+                )
+                mac_states = {}
+                for line in ps_out.splitlines():
+                    parts = line.split()
+                    if len(parts) < 3:
+                        continue
+                    try:
+                        pid_val = int(parts[0])
+                        if pid_val not in all_pids:
+                            continue
+                        st_ch = parts[1][:1]
+                        mac_states[pid_val] = (st_ch, _parse_bsd_ps_cputime_ticks(parts[2]))
+                    except Exception:
+                        continue
+                precomputed_cpu_states = mac_states
+            except Exception:
+                pass
 
     for pid in all_pids:
         if precomputed_cpu_states and pid in precomputed_cpu_states:

@@ -30,6 +30,15 @@ if os.environ.get("ANTIGRAVITY_EXECUTABLE_DATA_DIR"):
         os.environ["FEISHU_DESKTOP_CSRF_TOKEN"] = os.environ["ANTIGRAVITY_CSRF_TOKEN"]
     if os.environ.get("ANTIGRAVITY_PROJECT_ID") and not os.environ.get("FEISHU_DESKTOP_PROJECT_ID"):
         os.environ["FEISHU_DESKTOP_PROJECT_ID"] = os.environ["ANTIGRAVITY_PROJECT_ID"]
+    try:
+        from utils.desktop_bridge import persist_desktop_ls_runtime
+        persist_desktop_ls_runtime(
+            os.environ.get("FEISHU_DESKTOP_LS_ADDRESS", ""),
+            os.environ.get("FEISHU_DESKTOP_CSRF_TOKEN", ""),
+            os.environ.get("FEISHU_DESKTOP_PROJECT_ID", ""),
+        )
+    except Exception:
+        pass
 
 # Strip transient Antigravity CLI session env vars that may have been leaked into
 # PM2's saved environment if `pm2 restart --update-env` was run inside an agy session.
@@ -360,6 +369,11 @@ async def _async_graceful_shutdown(signum):
     except Exception:
         pass
     _kill_tracked_subprocesses_snapshot()
+    try:
+        from database import checkpoint_wal_sync
+        checkpoint_wal_sync()
+    except Exception:
+        pass
     os._exit(0)
 
 

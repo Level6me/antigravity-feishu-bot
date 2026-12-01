@@ -17,6 +17,7 @@ chat_id 省略时自动取数据库中最近活跃的会话。
 import os
 import sys
 import argparse
+from contextlib import closing
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -28,7 +29,7 @@ from multimodal import is_sensitive_upload_path, MAX_FILE_UPLOAD_BYTES
 def resolve_default_chat_id():
     """返回最近活跃会话 chat_id：优先 auth_sessions，回退 chat_sessions。"""
     try:
-        with get_db() as conn:
+        with closing(get_db()) as conn:
             row = conn.execute(
                 "SELECT chat_id FROM auth_sessions ORDER BY last_request_at DESC LIMIT 1"
             ).fetchone()
@@ -95,7 +96,7 @@ def send_message(text, chat_id=None, title=None):
 
 def main():
     parser = argparse.ArgumentParser(description="使用飞书 Lark API 发送本地文件、语音或文本/卡片到飞书会话")
-    parser.add_argument("target", help="本地文件路径；若传 --text 则此位置可传 chat_id")
+    parser.add_argument("target", nargs="?", default=None, help="本地文件路径；若传 --text 则此位置可传 chat_id 或省略")
     parser.add_argument("chat_id", nargs="?", default=None, help="目标会话 ID（省略则自动使用最近活跃会话）")
     parser.add_argument("--caption", default=None, help="可选：文件附带说明文字")
     parser.add_argument("--text", default=None, help="发送纯文本或 Markdown 卡片内容（无需上传文件）")
@@ -103,9 +104,13 @@ def main():
     args = parser.parse_args()
 
     if args.text is not None:
-        target_chat = args.chat_id or (args.target if args.target.startswith(("oc_", "ou_")) else None)
+        target_chat = args.chat_id or (
+            args.target if (args.target and args.target.startswith(("oc_", "ou_", "on_"))) else None
+        )
         ok, msg = send_message(args.text, target_chat, title=args.title)
     else:
+        if not args.target:
+            parser.error("发送文件时必须提供文件路径 target（发送文本请使用 --text）")
         ok, msg = send_file(args.target, args.chat_id, args.caption)
     print(f"[send_to_feishu] {msg}")
     sys.exit(0 if ok else 1)

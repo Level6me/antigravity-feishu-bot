@@ -109,19 +109,62 @@ print_detection_summary() {
 start_or_restart_pm2_service() {
     local svc_name="$1"
     local entry_py="$2"
-    local extra_env_prefix="$3"
+    shift 2
+    local env_pairs=("$@")
+    local py_exec="venv/bin/python3"
+    if [ -x "$py_exec" ]; then
+        :
+    else
+        py_exec="python3"
+    fi
     if pm2 describe "$svc_name" >/dev/null 2>&1; then
-        eval "${extra_env_prefix} pm2 restart \"$svc_name\" --update-env"
+        env "${env_pairs[@]}" pm2 restart "$svc_name" --update-env
         echo "✅ PM2 服务已重启: $svc_name"
     else
-        eval "${extra_env_prefix} pm2 start venv/bin/python3 --name \"$svc_name\" -- \"$entry_py\""
+        env "${env_pairs[@]}" pm2 start "$py_exec" --name "$svc_name" -- "$entry_py"
         echo "✅ PM2 服务已启动: $svc_name"
     fi
+}
+
+ensure_pm2_installed() {
+    if command -v pm2 &> /dev/null; then
+        return 0
+    fi
+    echo "⚠️ 未检测到 pm2，准备尝试自动安装 Node.js / npm / pm2..."
+    if [ "$OS_NAME" = "Darwin" ]; then
+        if ! command -v npm &> /dev/null; then
+            if command -v brew &> /dev/null; then
+                brew install node
+            else
+                echo "❌ 错误: 未检测到 npm 与 Homebrew，请先安装 Node.js 后重试。"
+                return 1
+            fi
+        fi
+        npm install -g pm2
+    else
+        if ! command -v npm &> /dev/null; then
+            if command -v apt-get &> /dev/null; then
+                sudo apt-get update
+                sudo apt-get install -y nodejs npm
+            else
+                echo "❌ 错误: 未找到 apt-get，无法自动安装 nodejs 和 npm。请手动安装后重试。"
+                return 1
+            fi
+        fi
+        sudo npm install -g pm2
+    fi
+    if ! command -v pm2 &> /dev/null; then
+        echo "❌ 错误: pm2 自动安装失败，请手动执行 npm install -g pm2"
+        return 1
+    fi
+    echo "✅ pm2 自动安装成功。"
+    return 0
 }
 
 deploy_cli_edition() {
     echo ""
     echo "🚀 [CLI 版部署] 服务名: ${CLI_SERVICE_NAME} + ${CLI_DAEMON_NAME}"
+    ensure_pm2_installed || exit 1
     start_or_restart_pm2_service "$CLI_SERVICE_NAME" "main.py" "FEISHU_BOT_FLAVOR=cli"
     start_or_restart_pm2_service "$CLI_DAEMON_NAME" "agy_daemon.py" "FEISHU_BOT_FLAVOR=cli"
 }
@@ -129,7 +172,7 @@ deploy_cli_edition() {
 deploy_desktop_edition() {
     local is_coexist="${1:-false}"
     echo ""
-    echo "🖥️ [桌面版部署] Sidecar: ${DESKTOP_SIDECAR_ID} | PM2: ${DESKTOP_PM2_NAME}"
+    echo "🖥️ [桌面版部署] Sidecar: ${DESKTOP_SIDECAR_ID} | PM2 备选: ${DESKTOP_PM2_NAME}"
 
     if [ "$is_coexist" = true ] && [ ! -f ".env.desktop" ]; then
         echo "------------------------------------------"
@@ -143,27 +186,38 @@ deploy_desktop_edition() {
     fi
 
     # 1. 注册 Antigravity 2.0 原生桌面端插件与 Sidecar (feishu-bridge/feishu-bot-desktop)
+    local sidecar_ok=false
     if [ -f "tools/install_macos_desktop.py" ]; then
         echo "🧩 正在安装/校验 Antigravity 桌面端插件 (${DESKTOP_SIDECAR_ID})..."
-        venv/bin/python3 tools/install_macos_desktop.py || python3 tools/install_macos_desktop.py || true
+        if venv/bin/python3 tools/install_macos_desktop.py || python3 tools/install_macos_desktop.py; then
+            sidecar_ok=true
+        else
+            echo "⚠️ Antigravity 桌面端插件注册未完全成功，可回退使用 PM2 独立运行。"
+        fi
     fi
 
-    # 2. 按需在 PM2 注册独立的桌面版后台服务 (feishu-bot-desktop)
-    local env_prefix="FEISHU_BOT_FLAVOR=desktop"
+    # 2. Sidecar 与 PM2 托管的 feishu-bot-desktop 属于同一实例的互斥启动方式，默认仅启用 Sidecar 以免双开抢消息
+    local env_pairs=("FEISHU_BOT_FLAVOR=desktop")
+    local work_dir
+    work_dir="$(pwd)"
     if [ -f ".env.desktop" ]; then
-        env_prefix="${env_prefix} FEISHU_ENV_FILE=$(pwd)/.env.desktop FEISHU_DB_PATH=$(pwd)/antigravity_bot_desktop.db"
+        env_pairs+=("FEISHU_ENV_FILE=${work_dir}/.env.desktop" "FEISHU_DB_PATH=${work_dir}/antigravity_bot_desktop.db")
     fi
-    if [ "$is_coexist" = true ] && [ ! -f ".env.desktop" ]; then
-        read -p "是否也在 PM2 启动 '${DESKTOP_PM2_NAME}'（未配置 .env.desktop 时建议仅由桌面端 Sidecar 拉起）？[y/N]: " start_desk_pm2
+
+    if [ "$sidecar_ok" = true ]; then
+        echo "ℹ️ Sidecar (${DESKTOP_SIDECAR_ID}) 与 PM2 (${DESKTOP_PM2_NAME}) 读取同一份桌面配置；请勿同时运行两者。"
+        read -p "是否改为使用 PM2 独立启动 '${DESKTOP_PM2_NAME}'（不依赖打开桌面 App；若由 Sidecar 托管请直接回车跳过）？[y/N]: " start_desk_pm2
         if [[ "$start_desk_pm2" =~ ^[Yy]$ ]]; then
-            start_or_restart_pm2_service "$DESKTOP_PM2_NAME" "main.py" "$env_prefix"
+            ensure_pm2_installed || exit 1
+            start_or_restart_pm2_service "$DESKTOP_PM2_NAME" "main.py" "${env_pairs[@]}"
         else
-            echo "⏭️ 已跳过 PM2 '${DESKTOP_PM2_NAME}'，桌面版将由 Antigravity 2.0 Sidecar (${DESKTOP_SIDECAR_ID}) 托管。"
+            echo "⏭️ 已跳过 PM2 '${DESKTOP_PM2_NAME}'，桌面版将由 Antigravity 2.0 Sidecar (${DESKTOP_SIDECAR_ID}) 独家托管。"
         fi
     else
         read -p "是否在 PM2 启动/重启桌面版后台服务 '${DESKTOP_PM2_NAME}'？[Y/n]: " start_desk_pm2
         if [[ ! "$start_desk_pm2" =~ ^[Nn]$ ]]; then
-            start_or_restart_pm2_service "$DESKTOP_PM2_NAME" "main.py" "$env_prefix"
+            ensure_pm2_installed || exit 1
+            start_or_restart_pm2_service "$DESKTOP_PM2_NAME" "main.py" "${env_pairs[@]}"
         fi
     fi
 }
@@ -231,7 +285,11 @@ if [ "$1" == "uninstall" ]; then
     fi
 
     if [ -f "tools/install_macos_desktop.py" ]; then
-        python3 tools/install_macos_desktop.py --disable >/dev/null 2>&1 || true
+        if [ -x "venv/bin/python3" ]; then
+            venv/bin/python3 tools/install_macos_desktop.py --disable >/dev/null 2>&1 || python3 tools/install_macos_desktop.py --disable >/dev/null 2>&1 || true
+        else
+            python3 tools/install_macos_desktop.py --disable >/dev/null 2>&1 || true
+        fi
     fi
     echo "✅ 后台服务与桌面端 Sidecar 注册已停止并移除。"
 
@@ -385,37 +443,6 @@ if [ -z "$PYTHON_BIN" ]; then
     exit 1
 fi
 echo "🐍 使用 Python: $PYTHON_BIN ($("$PYTHON_BIN" --version 2>&1))"
-
-if ! command -v pm2 &> /dev/null; then
-    echo "⚠️ 未检测到 pm2，准备尝试自动安装 Node.js / npm / pm2..."
-    if [ "$OS_NAME" = "Darwin" ]; then
-        if ! command -v npm &> /dev/null; then
-            if command -v brew &> /dev/null; then
-                brew install node
-            else
-                echo "❌ 错误: 未检测到 npm 与 Homebrew，请先安装 Node.js 后重试。"
-                exit 1
-            fi
-        fi
-        npm install -g pm2
-    else
-        if ! command -v npm &> /dev/null; then
-            if command -v apt-get &> /dev/null; then
-                sudo apt-get update
-                sudo apt-get install -y nodejs npm
-            else
-                echo "❌ 错误: 未找到 apt-get，无法自动安装 nodejs 和 npm。请手动安装后重试。"
-                exit 1
-            fi
-        fi
-        sudo npm install -g pm2
-    fi
-    if ! command -v pm2 &> /dev/null; then
-        echo "❌ 错误: pm2 自动安装失败，请手动执行 npm install -g pm2"
-        exit 1
-    fi
-    echo "✅ pm2 自动安装成功。"
-fi
 
 # --- 2. 源码获取与更新 ---
 REPO_URL="https://github.com/Level6me/antigravity-feishu-bot.git"

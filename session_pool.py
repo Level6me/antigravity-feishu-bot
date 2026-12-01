@@ -587,16 +587,27 @@ class SessionPool:
                 bg_set = set()
                 self._bg_close_tasks = bg_set
 
-            def _schedule_close(s_obj):
+            def _schedule_close(s_obj, cid_key: str = ""):
                 try:
                     t = asyncio.get_running_loop().create_task(s_obj.close())
                     bg_set.add(t)
+                    if cid_key:
+                        pending_closes = getattr(self, "_pending_closes", None)
+                        if pending_closes is None:
+                            pending_closes = {}
+                            self._pending_closes = pending_closes
+                        pending_closes[cid_key] = t
+                        t.add_done_callback(
+                            lambda done_t, k=cid_key: pending_closes.pop(k, None)
+                            if pending_closes.get(k) is done_t
+                            else None
+                        )
                     t.add_done_callback(lambda done_t: (bg_set.discard(done_t), done_t.exception() if not done_t.cancelled() else None))
                 except RuntimeError:
                     pass
 
             if sess:
-                _schedule_close(sess)
+                _schedule_close(sess, chat_id)
             # Evict excess idle unlocked sessions to bound total memory footprint on low-RAM hosts
             max_warm = int(getattr(config, "MAX_WARM_SESSIONS", 2) or 2)
             idle_candidates = [
@@ -607,7 +618,7 @@ class SessionPool:
                 idle_candidates.sort(key=lambda item: item[1].last_active_time)
                 for evict_cid, evict_sess in idle_candidates[:len(idle_candidates) - max_warm + 1]:
                     self._sessions.pop(evict_cid, None)
-                    _schedule_close(evict_sess)
+                    _schedule_close(evict_sess, evict_cid)
             sess = self._create_session(
                 transport=desired_transport,
                 chat_id=chat_id,
@@ -712,6 +723,14 @@ class SessionPool:
                 extra_dirs=extra_dirs,
                 transport=transport,
             )
+            pending_closes = getattr(self, "_pending_closes", None)
+            if isinstance(pending_closes, dict):
+                pending_close = pending_closes.get(chat_id)
+                if pending_close is not None and not pending_close.done():
+                    try:
+                        await asyncio.wait_for(asyncio.shield(pending_close), timeout=3.0)
+                    except Exception:
+                        pass
             if not sess.is_alive():
                 if not sess.lock.locked() and not sess._start_lock.locked():
                     await sess.start()

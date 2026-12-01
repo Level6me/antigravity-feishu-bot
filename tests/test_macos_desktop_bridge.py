@@ -338,6 +338,212 @@ class TestDesktopBidirectionalBridge(unittest.TestCase):
         self.assertIn("FEISHU_APP_SECRET=sec_qr_test_5678", content)
         self.assertIn("FEISHU_BOT_FLAVOR=desktop", content)
 
+    def test_p0_fixes_send_cli_bridge_edge_cases_mcp_and_concurrency(self) -> None:
+        import importlib.util
+        import urllib.error
+        from unittest.mock import AsyncMock, MagicMock
+        import acp_client
+        import database
+        import executor
+        import math_decision_model as mdm
+        import send_to_feishu
+        from tools import feishu_qr_onboard, install_macos_desktop
+        from utils import desktop_bridge, quota
+
+        # 1. send_to_feishu CLI `--text` without positional `target` + DB connection close
+        fake_conn = MagicMock()
+        fake_conn.execute.return_value.fetchone.return_value = ("oc_default_1",)
+        with patch("send_to_feishu.get_db", return_value=fake_conn):
+            self.assertEqual(send_to_feishu.resolve_default_chat_id(), "oc_default_1")
+        fake_conn.close.assert_called_once()
+
+        with patch.object(sys, "argv", ["send_to_feishu.py", "--text", "桌面端已完结", "--title", "同步"]), \
+             patch("send_to_feishu.send_message", return_value=(True, "ok")) as mock_send_msg:
+            with self.assertRaises(SystemExit) as cm:
+                send_to_feishu.main()
+            self.assertEqual(cm.exception.code, 0)
+        mock_send_msg.assert_called_once_with("桌面端已完结", None, title="同步")
+
+        # 2. desktop_bridge: URI unquote (%20), no cross-project fallback_pid leak, runtime LS creds
+        spaced_dir = os.path.join(self.tmp.name, "My Project")
+        other_dir = os.path.join(self.tmp.name, "Other Project")
+        os.makedirs(spaced_dir, exist_ok=True)
+        os.makedirs(other_dir, exist_ok=True)
+        with open(os.path.join(self.desktop_home, "projects.json"), "w", encoding="utf-8") as f:
+            json.dump({"projects": [{"id": "pid-spaced", "uri": f"file://{spaced_dir.replace(' ', '%20')}"}]}, f)
+        with open(os.path.join(self.cfg_dir, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({"sidecars": {"feishu-bridge/feishu-bot-desktop": {"projectId": "pid-wrong-fallback"}}}, f)
+        with patch.dict(os.environ, {
+            "ANTIGRAVITY_DESKTOP_HOME": self.desktop_home,
+            "ANTIGRAVITY_CONFIG_DIR": self.cfg_dir,
+        }, clear=True):
+            self.assertEqual(desktop_bridge.resolve_desktop_project_id(spaced_dir), "pid-spaced")
+            self.assertEqual(desktop_bridge.resolve_desktop_project_id(other_dir), "")
+
+            exec_rt_dir = os.path.join(self.tmp.name, "exec_data")
+            with patch.dict(os.environ, {"ANTIGRAVITY_EXECUTABLE_DATA_DIR": exec_rt_dir}, clear=False):
+                rt_file = desktop_bridge.persist_desktop_ls_runtime("127.0.0.1:54321", "csrf-rt", "pid-rt")
+                self.assertTrue(rt_file and os.path.isfile(rt_file))
+                addr, csrf = desktop_bridge.resolve_desktop_ls_credentials()
+                self.assertEqual((addr, csrf), ("127.0.0.1:54321", "csrf-rt"))
+
+        # 3. desktop_bridge: ms timestamp normalization, offset incremental pull, HTTPS fallback, project switch clear
+        conv_ms = "33333333-3333-3333-3333-333333333333"
+        tp_ms = os.path.join(self.desktop_home, "brain", conv_ms, ".system_generated", "logs", "transcript.jsonl")
+        os.makedirs(os.path.dirname(tp_ms), exist_ok=True)
+        ms_now = int((1730000000.0) * 1000)
+        with open(tp_ms, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "FINAL_RESPONSE", "content": "第1轮结果", "timestamp": ms_now}) + "\n")
+
+        seen_schemes = []
+
+        class _FakeResp:
+            def __init__(self, obj: dict):
+                self._raw = json.dumps(obj).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return self._raw
+
+        def fake_https_fallback(req, timeout=8.0, context=None):
+            seen_schemes.append("https" if req.full_url.startswith("https://") else "http")
+            if req.full_url.startswith("http://"):
+                raise urllib.error.URLError("http refused, use https")
+            return _FakeResp({"state": {"summary": "第一版摘要", "runState": "RUN_STATE_IDLE"}})
+
+        sdata = {"desktop_handoff": {"desktop_conv_id": conv_ms, "project_dir": spaced_dir, "last_pulled_ts": 100.0}}
+        with patch.dict(os.environ, {
+            "ANTIGRAVITY_DESKTOP_HOME": self.desktop_home,
+            "FEISHU_DESKTOP_LS_ADDRESS": "127.0.0.1:44444",
+            "FEISHU_DESKTOP_CSRF_TOKEN": "tok-https",
+        }), patch("urllib.request.urlopen", side_effect=fake_https_fallback):
+            r1 = desktop_bridge.pull_from_desktop("oc_ms", sdata, only_if_newer=True)
+            self.assertTrue(r1["has_updates"])
+            self.assertIn("https", seen_schemes)
+            self.assertLess(sdata["desktop_handoff"]["last_pulled_ts"], 1e11)
+
+            # Append line with older/missing ts -> still caught via byte-offset cursor!
+            with open(tp_ms, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "FINAL_RESPONSE", "content": "第2轮增量补充"}) + "\n")
+            r2 = desktop_bridge.pull_from_desktop("oc_ms", sdata, only_if_newer=True)
+            self.assertTrue(r2["has_updates"])
+            self.assertIn("第2轮增量补充", r2["summary_preview"])
+
+        # Project switch without LS clears stale desktop_conv_id
+        with patch.dict(os.environ, {
+            "ANTIGRAVITY_DESKTOP_HOME": self.desktop_home,
+            "ANTIGRAVITY_CONFIG_DIR": self.cfg_dir,
+        }, clear=True):
+            sdata["project"] = other_dir
+            res_sw = desktop_bridge.handoff_to_desktop("oc_ms", sdata)
+            self.assertEqual(res_sw["desktop_conv_id"], "")
+
+        # 4. macOS `ps` COMM with spaces & DD-HH:MM:SS CPU time parsing
+        mac_ps_spaces = (
+            "  PID  PPID STAT COMM                              TIME ARGS\n"
+            "  500     1 S    /Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper 00:02.00 /Applications/Antigravity Helper\n"
+            "  501   500 R    python3                            1-02:03:04 python3 worker.py\n"
+        )
+        with patch("os.path.isdir", return_value=False), \
+             patch.object(sys, "platform", "darwin"), \
+             patch("subprocess.check_output", return_value=mac_ps_spaces):
+            st = executor._get_process_tree_status(500)
+        self.assertIn("python3", st["worker_names"])
+        self.assertGreater(st["total_cputime"], 86400)
+        self.assertEqual(mdm._parse_bsd_ps_cputime_ticks("1-00:00:01"), 8640100)
+
+        # 5. QR onboarding retries transient URLError during poll
+        poll_seq = [urllib.error.URLError("temp glitch"), (200, {"client_id": "cid_retry", "client_secret": "csec_retry"})]
+
+        def fake_poll_net(url, params):
+            act = params.get("action")
+            if act == "init":
+                return 200, {"nonce": "n1"}
+            if act == "begin":
+                return 200, {"device_code": "dc1", "verification_uri_complete": "https://accounts.feishu.cn/x", "interval": 2}
+            nxt = poll_seq.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
+
+        qr_creds = feishu_qr_onboard.run_qr_registration(
+            timeout_seconds=30,
+            post_fn=fake_poll_net,
+            sleep_fn=lambda _: None,
+            qr_printer=lambda *_: None,
+        )
+        self.assertEqual(qr_creds["app_id"], "cid_retry")
+
+        # 6. install_macos_desktop fallback plugin copy & MCP server tool dispatch
+        plugin_src = os.path.join(BASE_DIR, "desktop_plugin", "feishu-bridge")
+        copied_plug = install_macos_desktop.sync_plugin_dir_fallback(plugin_src, self.cfg_dir, enable=True)
+        self.assertTrue(os.path.isfile(os.path.join(copied_plug, "mcp_config.json")))
+        self.assertTrue(os.path.isfile(os.path.join(copied_plug, "mcp", "feishu_mcp_server.py")))
+        install_macos_desktop.sync_plugin_dir_fallback(plugin_src, self.cfg_dir, enable=False)
+        self.assertFalse(os.path.exists(copied_plug))
+
+        mcp_path = os.path.join(plugin_src, "mcp", "feishu_mcp_server.py")
+        spec = importlib.util.spec_from_file_location("feishu_mcp_server", mcp_path)
+        mcp_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mcp_mod)
+        tl = mcp_mod.handle_rpc_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        self.assertEqual([t["name"] for t in tl["result"]["tools"]], ["feishu_reply", "feishu_send_file"])
+        with patch.object(mcp_mod, "_run_send_cli", return_value={"ok": True, "text": "sent"}) as mock_cli:
+            tc = mcp_mod.handle_rpc_request({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "feishu_reply", "arguments": {"text": "MCP汇报", "title": "桌面端"}},
+            })
+            self.assertFalse(tc["result"]["isError"])
+            mock_cli.assert_called_once_with(["--text", "MCP汇报", "--title", "桌面端"])
+
+        # 7. database deep-merge + ephemeral base_model preservation & acp CancelledError cleanup
+        san = database._sanitize_ephemeral_session_copy({
+            "model": "gemini-3.8-pro-high",
+            "base_model": "gemini-3.8-flash-low",
+            "_ephemeral_adaptive_active": True,
+            "_ephemeral_base_model": "gemini-3.8-flash-low",
+            "_ephemeral_base_effort": "low",
+            "_ephemeral_had_base_model": True,
+        })
+        self.assertEqual(san["model"], "gemini-3.8-flash-low")
+        self.assertNotIn("_ephemeral_adaptive_active", san)
+        merged_nested = database._three_way_merge_value(
+            {"desktop_conv_id": "d1", "other": 1},
+            {"desktop_conv_id": "old", "other": 1},
+            {"desktop_conv_id": "old", "other": 1, "last_pulled_ts": 99.0},
+        )
+        self.assertEqual(merged_nested, {"desktop_conv_id": "d1", "other": 1, "last_pulled_ts": 99.0})
+
+        async def _test_acp_cancel():
+            sess = acp_client.AcpPersistentSession("oc_cancel", "gemini-3.8-flash-low", project_dir=self.proj_dir)
+            fake_proc = MagicMock()
+            fake_proc.returncode = None
+            fake_proc.pid = 99999
+            fake_proc.stdout = MagicMock()
+            fake_proc.stderr = MagicMock()
+            with patch("acp_client.ANTIGRAVITY_BIN", "/bin/true"), \
+                 patch("asyncio.create_subprocess_exec", AsyncMock(return_value=fake_proc)), \
+                 patch.object(sess, "_drain_stderr", AsyncMock()), \
+                 patch.object(sess, "_read_stdout_loop", AsyncMock()), \
+                 patch.object(sess, "_initialize_and_open_session", AsyncMock(side_effect=asyncio.CancelledError())), \
+                 patch.object(sess, "_terminate_process_only", AsyncMock()) as mock_term:
+                with self.assertRaises(asyncio.CancelledError):
+                    await sess._start_process()
+                mock_term.assert_awaited_once()
+
+        asyncio.run(_test_acp_cancel())
+
+        # 8. quota._discover_lsof recognizes truncated macOS language_server name
+        with patch("subprocess.check_output", return_value="language_ 123 user 12u IPv4 0x1234 0t0 TCP 127.0.0.1:49152 (LISTEN)\n"):
+            self.assertIn(49152, quota._discover_lsof())
+
 
 if __name__ == "__main__":
     unittest.main()

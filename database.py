@@ -337,6 +337,16 @@ def _shutdown_all_async_db_conns() -> None:
                 pass
 
 
+def checkpoint_wal_sync() -> None:
+    """Best-effort SQLite WAL checkpoint & async DB thread teardown prior to process exit."""
+    _shutdown_all_async_db_conns()
+    try:
+        with closing(get_db()) as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except Exception:
+        pass
+
+
 atexit.register(_shutdown_all_async_db_conns)
 
 
@@ -390,8 +400,41 @@ async def get_session_async(chat_id):
                 return SessionDict(norm, _db_baseline=copy.deepcopy(norm))
 
 
+def _three_way_merge_value(db_val, base_val, local_val):
+    """Recursively three-way merge nested dictionaries so concurrent sub-key edits are preserved."""
+    if isinstance(local_val, dict) and isinstance(base_val, dict) and isinstance(db_val, dict):
+        merged_sub = {}
+        for sk in set(db_val.keys()) | set(base_val.keys()) | set(local_val.keys()):
+            in_loc = sk in local_val
+            in_bas = sk in base_val
+            loc_changed = (in_loc != in_bas) or (in_loc and local_val[sk] != base_val[sk])
+            if loc_changed:
+                if in_loc:
+                    merged_sub[sk] = _three_way_merge_value(db_val.get(sk), base_val.get(sk), local_val[sk])
+            elif sk in db_val:
+                merged_sub[sk] = copy.deepcopy(db_val[sk])
+        return merged_sub
+    return copy.deepcopy(local_val)
+
+
+def _sanitize_ephemeral_session_copy(data: dict) -> dict:
+    """Return a shallow copy of session dict with ephemeral per-turn adaptive model stripped to base_model."""
+    clean = {k: v for k, v in data.items() if k != "_isolated_pool_key"}
+    if clean.pop("_ephemeral_adaptive_active", False):
+        base_m = clean.get("_ephemeral_base_model") or clean.get("base_model")
+        if base_m:
+            clean["model"] = base_m
+        if "_ephemeral_base_effort" in clean:
+            clean["reasoning_effort"] = clean.pop("_ephemeral_base_effort")
+        if not clean.pop("_ephemeral_had_base_model", True) and clean.get("base_model") == base_m:
+            clean.pop("base_model", None)
+    clean.pop("_ephemeral_base_model", None)
+    clean.pop("_ephemeral_had_base_model", None)
+    return clean
+
+
 async def _three_way_merge_locked(chat_id: str, data: dict, baseline: dict) -> dict:
-    clean_local = {k: v for k, v in data.items() if k != "_isolated_pool_key"}
+    clean_local = _sanitize_ephemeral_session_copy(data)
     async with _shared_aiosqlite_conn() as db:
         await db.execute('BEGIN IMMEDIATE')
         try:
@@ -406,7 +449,7 @@ async def _three_way_merge_locked(chat_id: str, data: dict, baseline: dict) -> d
                 local_changed = (in_local != in_base) or (in_local and clean_local[k] != baseline[k])
                 if local_changed:
                     if in_local:
-                        merged[k] = clean_local[k]
+                        merged[k] = _three_way_merge_value(db_latest.get(k), baseline.get(k), clean_local[k])
                 else:
                     if k in db_latest:
                         merged[k] = copy.deepcopy(db_latest[k])
@@ -428,14 +471,32 @@ async def save_session_async(chat_id, data):
         return
     tracked_base = getattr(data, "_db_baseline", None)
     if isinstance(tracked_base, dict):
+        is_ephemeral = bool(isinstance(data, dict) and data.get("_ephemeral_adaptive_active"))
+        live_ephemeral = (
+            {
+                "model": data.get("model"),
+                "reasoning_effort": data.get("reasoning_effort"),
+                "base_model": data.get("base_model"),
+                "_ephemeral_adaptive_active": True,
+                "_ephemeral_base_model": data.get("_ephemeral_base_model"),
+                "_ephemeral_base_effort": data.get("_ephemeral_base_effort"),
+                "_ephemeral_had_base_model": data.get("_ephemeral_had_base_model"),
+            }
+            if is_ephemeral
+            else None
+        )
         async with _get_session_lock(chat_id):
             merged = await _three_way_merge_locked(chat_id, data, tracked_base)
             data.clear()
             data.update(copy.deepcopy(merged))
             data._db_baseline = copy.deepcopy(merged)
+            if live_ephemeral:
+                for ek, ev in live_ephemeral.items():
+                    if ev is not None:
+                        data[ek] = ev
         return
     async with _get_session_lock(chat_id):
-        clean_data = {k: v for k, v in data.items() if k != "_isolated_pool_key"} if isinstance(data, dict) else data
+        clean_data = _sanitize_ephemeral_session_copy(data) if isinstance(data, dict) else data
         async with _shared_aiosqlite_conn() as db:
             await db.execute('BEGIN IMMEDIATE')
             try:

@@ -387,9 +387,14 @@ def _read_self_proc_metrics() -> tuple[float, float, str]:
         import resource
         import sys
         usage = resource.getrusage(resource.RUSAGE_SELF)
-        # macOS ru_maxrss is in bytes; Linux/BSD is in kilobytes
+        # macOS ru_maxrss is in bytes (high-water mark); prefer psutil current RSS when available
         divisor = (1024.0 * 1024.0) if sys.platform == "darwin" else 1024.0
         mem_mb = round(float(usage.ru_maxrss) / divisor, 1)
+        try:
+            import psutil  # type: ignore
+            mem_mb = round(float(psutil.Process(os.getpid()).memory_info().rss) / (1024.0 * 1024.0), 1)
+        except Exception:
+            pass
         proc_up_sec = max(0.0, time.monotonic() - _BOT_START_MONOTONIC)
         uptime_str = _format_uptime_cn(proc_up_sec)
 

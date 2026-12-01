@@ -437,10 +437,17 @@ def write_env_credentials(env_path: str, app_id: str, app_secret: str, *, flavor
             out_lines.append(f"{k}={v}")
 
     tmp_path = abs_path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        f.write("\n".join(out_lines) + "\n")
-    os.chmod(tmp_path, 0o600)
-    os.replace(tmp_path, abs_path)
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(out_lines) + "\n")
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, abs_path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
     return abs_path
 
 
@@ -497,10 +504,15 @@ def run_qr_registration(
 
     while time.monotonic() < deadline:
         sleep_fn(interval)
-        st3, poll_data = post_fn(
-            endpoint,
-            {"action": "poll", "device_code": device_code},
-        )
+        try:
+            st3, poll_data = post_fn(
+                endpoint,
+                {"action": "poll", "device_code": device_code},
+            )
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as net_err:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"等待飞书扫码轮询因网络波动超时: {net_err}") from net_err
+            continue
         if st3 == 200 and poll_data.get("client_id") and poll_data.get("client_secret"):
             user_info = poll_data.get("user_info") if isinstance(poll_data.get("user_info"), dict) else {}
             return {

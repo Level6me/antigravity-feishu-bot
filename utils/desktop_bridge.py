@@ -15,10 +15,13 @@ import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -26,6 +29,61 @@ import config
 from logger import log
 
 _UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+_RUNTIME_LOCK = threading.RLock()
+
+
+def get_desktop_ls_runtime_path() -> str:
+    """Return path to persisted Sidecar Desktop LS runtime metadata JSON."""
+    exec_data_dir = os.environ.get("ANTIGRAVITY_EXECUTABLE_DATA_DIR", "").strip()
+    if exec_data_dir:
+        return os.path.join(os.path.abspath(os.path.expanduser(exec_data_dir)), "feishu_ls_runtime.json")
+    return os.path.join(config.get_antigravity_desktop_home(), "sidecar_data", "feishu_ls_runtime.json")
+
+
+def persist_desktop_ls_runtime(ls_address: str, csrf_token: str, project_id: str = "") -> Optional[str]:
+    """Atomically persist active Sidecar Desktop LS credentials with 0600 permissions."""
+    addr = (ls_address or "").strip()
+    csrf = (csrf_token or "").strip()
+    if not addr and not csrf and not (project_id or "").strip():
+        return None
+    out_path = get_desktop_ls_runtime_path()
+    tmp_path = out_path + ".tmp"
+    payload = {
+        "ls_address": addr,
+        "csrf_token": csrf,
+        "project_id": (project_id or "").strip(),
+        "updated_at": time.time(),
+    }
+    try:
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        with _RUNTIME_LOCK:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False)
+                f.write("\n")
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, out_path)
+        return out_path
+    except Exception as exc:
+        log.debug(f"[DesktopBridge] Failed to persist desktop LS runtime metadata: {exc}")
+        return None
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _load_desktop_ls_runtime() -> Dict[str, Any]:
+    candidates = [
+        get_desktop_ls_runtime_path(),
+        os.path.join(config.get_antigravity_desktop_home(), "sidecar_data", "feishu_ls_runtime.json"),
+    ]
+    for path in candidates:
+        data = _load_json_safe(path)
+        if isinstance(data, dict) and (data.get("ls_address") or data.get("csrf_token")):
+            return data
+    return {}
 
 
 def resolve_desktop_ls_credentials() -> Tuple[str, str]:
@@ -38,6 +96,10 @@ def resolve_desktop_ls_credentials() -> Tuple[str, str]:
         os.environ.get("FEISHU_DESKTOP_CSRF_TOKEN", "").strip()
         or os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
     )
+    if not addr or not csrf:
+        rt = _load_desktop_ls_runtime()
+        addr = addr or str(rt.get("ls_address") or "").strip()
+        csrf = csrf or str(rt.get("csrf_token") or "").strip()
     return addr, csrf
 
 
@@ -55,8 +117,19 @@ def _load_json_safe(path: str) -> Optional[Any]:
     try:
         with open(path, "r", encoding="utf-8", errors="ignore") as f:
             return json.load(f)
-    except Exception:
+    except Exception as exc:
+        log.debug(f"[DesktopBridge] Failed to parse JSON from {path}: {exc}")
         return None
+
+
+def _decode_file_uri(raw_uri: str) -> str:
+    uri = (raw_uri or "").strip()
+    if not uri:
+        return ""
+    if uri.startswith("file://"):
+        parsed = urllib.parse.urlparse(uri)
+        return urllib.parse.unquote(parsed.path or uri[7:])
+    return uri
 
 
 def resolve_desktop_project_id(project_dir: str = "") -> str:
@@ -65,7 +138,26 @@ def resolve_desktop_project_id(project_dir: str = "") -> str:
     config_dir = config.get_antigravity_config_dir()
     desktop_home = config.get_antigravity_desktop_home()
 
-    # 1. Inspect `~/.gemini/config/config.json` sidecar projectId entries
+    # 1. Inspect local desktop project registry files if present (strict workspace path match)
+    if target_real:
+        for fname in ("projects.json", "workspaces.json"):
+            pdata = _load_json_safe(os.path.join(desktop_home, fname))
+            if isinstance(pdata, dict):
+                items = pdata.get("projects") if isinstance(pdata.get("projects"), list) else list(pdata.values())
+            elif isinstance(pdata, list):
+                items = pdata
+            else:
+                items = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                p_uri = _decode_file_uri(str(item.get("path") or item.get("workspacePath") or item.get("uri") or ""))
+                if p_uri and os.path.isdir(p_uri) and os.path.realpath(p_uri) == target_real:
+                    pid = str(item.get("id") or item.get("projectId") or "").strip()
+                    if pid:
+                        return pid
+
+    # 2. Inspect `~/.gemini/config/config.json` sidecar projectId entries (only fallback when target_real unspecified)
     cfg_data = _load_json_safe(os.path.join(config_dir, "config.json"))
     fallback_pid = ""
     if isinstance(cfg_data, dict):
@@ -82,47 +174,81 @@ def resolve_desktop_project_id(project_dir: str = "") -> str:
                         fallback_pid = str(entry["projectId"]).strip()
                         break
 
-    # 2. Inspect local desktop project registry files if present
-    if target_real:
-        for fname in ("projects.json", "workspaces.json"):
-            pdata = _load_json_safe(os.path.join(desktop_home, fname))
-            if isinstance(pdata, dict):
-                items = pdata.get("projects") if isinstance(pdata.get("projects"), list) else list(pdata.values())
-            elif isinstance(pdata, list):
-                items = pdata
-            else:
-                items = []
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                p_uri = str(item.get("path") or item.get("workspacePath") or item.get("uri") or "").strip()
-                if p_uri.startswith("file://"):
-                    p_uri = p_uri[7:]
-                if p_uri and os.path.isdir(p_uri) and os.path.realpath(p_uri) == target_real:
-                    pid = str(item.get("id") or item.get("projectId") or "").strip()
-                    if pid:
-                        return pid
-
-    # 3. Environment variable fallback
+    # 3. Environment variable / runtime metadata fallback
+    rt_pid = str(_load_desktop_ls_runtime().get("project_id") or "").strip()
     env_pid = (
         os.environ.get("FEISHU_DESKTOP_PROJECT_ID", "").strip()
         or os.environ.get("ANTIGRAVITY_PROJECT_ID", "").strip()
+        or rt_pid
     )
-    return env_pid or fallback_pid
+    if env_pid:
+        return env_pid
+    return fallback_pid if not target_real else ""
 
 
-def _read_recent_transcript_turns(transcript_path: str, *, since_ts: float = 0.0, max_turns: int = 6) -> List[Dict[str, Any]]:
-    """Extract compact (role, text, ts) turns from a transcript.jsonl file."""
+def _normalize_epoch_seconds(raw_ts: Any) -> float:
+    """Normalize numeric (sec/ms) or ISO timestamp values into epoch seconds."""
+    if isinstance(raw_ts, (int, float)):
+        val = float(raw_ts)
+        if val > 1e12:
+            val /= 1000.0
+        return val
+    if isinstance(raw_ts, str) and raw_ts.strip():
+        s = raw_ts.strip()
+        try:
+            num = float(s)
+            return num / 1000.0 if num > 1e12 else num
+        except ValueError:
+            pass
+        try:
+            from datetime import datetime
+            return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+        except Exception:
+            return 0.0
+    return 0.0
+
+
+def _read_recent_transcript_turns(
+    transcript_path: str,
+    *,
+    since_ts: float = 0.0,
+    max_turns: int = 6,
+    since_offset: int = 0,
+    return_meta: bool = False,
+) -> Any:
+    """Extract compact (role, text, ts) turns from a transcript.jsonl file.
+
+    Supports incremental byte-offset reading when `since_offset > 0` to avoid O(N) re-parsing
+    and 256KB tail truncation. Preserves list return unless `return_meta=True`.
+    """
+    empty_meta = {"turns": [], "new_offset": since_offset}
     if not transcript_path or not os.path.isfile(transcript_path):
-        return []
+        return empty_meta if return_meta else []
     try:
         fsize = os.path.getsize(transcript_path)
+        sought_mid_file = False
+        read_start = 0
+        if since_offset > 0 and fsize >= since_offset:
+            read_start = since_offset
+        elif fsize > 262144:
+            read_start = fsize - 262144
+            sought_mid_file = True
+
         with open(transcript_path, "rb") as bf:
-            if fsize > 262144:
-                bf.seek(fsize - 262144)
-            raw_lines = bf.read().decode("utf-8", errors="ignore").splitlines()
-    except Exception:
-        return []
+            if read_start > 0:
+                bf.seek(read_start)
+            raw_bytes = bf.read()
+            new_offset = read_start + len(raw_bytes)
+        raw_lines = raw_bytes.decode("utf-8", errors="ignore").splitlines()
+        if sought_mid_file and raw_lines:
+            # Drop potentially partial leading line when seeking arbitrarily into large log tail
+            raw_lines = raw_lines[1:]
+    except Exception as exc:
+        log.debug(f"[DesktopBridge] Failed to read transcript {transcript_path}: {exc}")
+        return empty_meta if return_meta else []
+
+    norm_since = _normalize_epoch_seconds(since_ts) if since_ts else 0.0
+    using_offset = since_offset > 0 and read_start == since_offset
 
     turns: List[Dict[str, Any]] = []
     for raw in raw_lines:
@@ -139,23 +265,20 @@ def _read_recent_transcript_turns(transcript_path: str, *, since_ts: float = 0.0
         content = str(obj.get("content") or obj.get("text") or "").strip()
         if not content:
             continue
-        ts_val = 0.0
-        raw_ts = obj.get("timestamp") or obj.get("ts") or obj.get("created_at")
-        if isinstance(raw_ts, (int, float)):
-            ts_val = float(raw_ts)
-        elif isinstance(raw_ts, str) and raw_ts:
-            try:
-                from datetime import datetime
-                ts_val = datetime.fromisoformat(raw_ts.replace("Z", "+00:00")).timestamp()
-            except Exception:
-                ts_val = 0.0
-        if since_ts > 0 and ts_val > 0 and ts_val <= since_ts:
-            continue
+        ts_val = _normalize_epoch_seconds(obj.get("timestamp") or obj.get("ts") or obj.get("created_at"))
+        if norm_since > 0:
+            if ts_val > 0 and ts_val <= norm_since:
+                continue
+            if ts_val <= 0 and not using_offset:
+                continue
         role = "user" if ev_type == "USER_INPUT" else "assistant"
         clean = re.sub(r"\s+", " ", content).strip()
         turns.append({"role": role, "text": clean[:600], "ts": ts_val})
 
-    return turns[-max_turns:]
+    selected = turns[-max_turns:]
+    if return_meta:
+        return {"turns": selected, "new_offset": new_offset}
+    return selected
 
 
 def get_desktop_transcript_path(conv_id: str) -> str:
@@ -173,26 +296,45 @@ def _call_conversation_service(method: str, payload: Dict[str, Any], *, timeout:
     addr, csrf = resolve_desktop_ls_credentials()
     if not addr or not csrf:
         return None
-    url = f"http://{addr}/product.v1.ConversationService/{method}"
+    if addr.startswith(("http://", "https://")):
+        urls = [f"{addr.rstrip('/')}/product.v1.ConversationService/{method}"]
+    else:
+        urls = [
+            f"http://{addr}/product.v1.ConversationService/{method}",
+            f"https://{addr}/product.v1.ConversationService/{method}",
+        ]
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=data,
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Connect-Protocol-Version": "1",
-            "x-antigravity-csrf-token": csrf,
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="ignore")
-        parsed = json.loads(raw) if raw else {}
-        return parsed if isinstance(parsed, dict) else {}
-    except Exception as exc:
-        log.warning(f"[DesktopBridge] ConversationService/{method} failed: {exc}")
-        return None
+    last_exc: Optional[Exception] = None
+    for url in urls:
+        req = urllib.request.Request(
+            url,
+            data=data,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Connect-Protocol-Version": "1",
+                "x-antigravity-csrf-token": csrf,
+            },
+        )
+        try:
+            if url.startswith("https://"):
+                ctx = ssl._create_unverified_context()
+                try:
+                    resp_ctx = urllib.request.urlopen(req, context=ctx, timeout=timeout)
+                except TypeError:
+                    resp_ctx = urllib.request.urlopen(req, timeout=timeout)
+            else:
+                resp_ctx = urllib.request.urlopen(req, timeout=timeout)
+            with resp_ctx as resp:
+                raw = resp.read().decode("utf-8", errors="ignore")
+            parsed = json.loads(raw) if raw else {}
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception as exc:
+            last_exc = exc
+            continue
+    if last_exc is not None:
+        log.warning(f"[DesktopBridge] ConversationService/{method} failed: {last_exc}")
+    return None
 
 
 def build_feishu_handoff_prompt(
@@ -273,8 +415,8 @@ def _snapshot_desktop_brain_mtimes() -> Dict[str, float]:
                 p = os.path.join(brain_dir, entry)
                 if os.path.isdir(p):
                     out[entry] = os.path.getmtime(p)
-    except Exception:
-        pass
+    except Exception as exc:
+        log.debug(f"[DesktopBridge] snapshot brain mtimes failed: {exc}")
     return out
 
 
@@ -342,12 +484,21 @@ def handoff_to_desktop(
     link = session_data.get("desktop_handoff")
     if not isinstance(link, dict):
         link = {}
+    prev_proj = str(link.get("project_dir") or "").strip()
+    same_proj = bool(prev_proj and os.path.realpath(prev_proj) == os.path.realpath(valid_proj))
+    final_conv_id = desktop_conv_id or (link.get("desktop_conv_id", "") if same_proj else "")
+    conv_changed = bool(final_conv_id != link.get("desktop_conv_id", ""))
+    tp = get_desktop_transcript_path(final_conv_id) if final_conv_id else ""
+    init_offset = os.path.getsize(tp) if (tp and os.path.isfile(tp) and conv_changed) else int(link.get("last_pulled_offset") or 0) if same_proj and not conv_changed else 0
     link.update({
-        "desktop_conv_id": desktop_conv_id or link.get("desktop_conv_id", ""),
+        "desktop_conv_id": final_conv_id,
         "project_id": project_id,
         "project_dir": valid_proj,
         "handed_off_at": now_ts,
         "last_pulled_ts": now_ts,
+        "last_pulled_offset": init_offset,
+        "last_pulled_path": tp,
+        "last_pulled_summary": "" if conv_changed else str(link.get("last_pulled_summary") or ""),
         "transport": transport,
         "handoff_file": handoff_file,
     })
@@ -384,26 +535,40 @@ def pull_from_desktop(
     """Pull latest Desktop conversation progress back into Feishu's `_relay_handoff_context`."""
     link = session_data.get("desktop_handoff") if isinstance(session_data.get("desktop_handoff"), dict) else {}
     desktop_conv_id = str(link.get("desktop_conv_id") or "").strip()
-    last_pulled_ts = float(link.get("last_pulled_ts") or 0.0)
+    last_pulled_ts = _normalize_epoch_seconds(link.get("last_pulled_ts") or 0.0)
+    last_summary = str(link.get("last_pulled_summary") or "").strip()
 
-    if not desktop_conv_id:
-        desktop_conv_id = _discover_latest_desktop_conversation(since_ts=last_pulled_ts if only_if_newer else 0.0)
+    if not desktop_conv_id and not only_if_newer:
+        desktop_conv_id = _discover_latest_desktop_conversation(since_ts=0.0)
     if not desktop_conv_id:
         return {"ok": False, "has_updates": False, "reason": "未找到关联的 Antigravity 桌面端会话"}
 
     tp = get_desktop_transcript_path(desktop_conv_id)
-    tp_mtime = os.path.getmtime(tp) if os.path.isfile(tp) else 0.0
+    tp_exists = os.path.isfile(tp)
+    tp_mtime = os.path.getmtime(tp) if tp_exists else 0.0
+    tp_size = os.path.getsize(tp) if tp_exists else 0
+    prev_offset = int(link.get("last_pulled_offset") or 0) if link.get("last_pulled_path") == tp else 0
 
     cs_info = _call_conversation_service("GetConversation", {"conversationId": desktop_conv_id})
     cs_state = cs_info.get("state") if isinstance(cs_info, dict) and isinstance(cs_info.get("state"), dict) else {}
     cs_summary = str(cs_state.get("summary") or "").strip()
     cs_run_state = str(cs_state.get("runState") or "").strip()
+    summary_changed = bool(cs_summary and cs_summary != last_summary)
 
-    if only_if_newer and tp_mtime <= last_pulled_ts and not cs_summary:
+    if only_if_newer and tp_mtime <= last_pulled_ts and tp_size <= prev_offset and not summary_changed:
         return {"ok": True, "has_updates": False, "desktop_conv_id": desktop_conv_id}
 
-    turns = _read_recent_transcript_turns(tp, since_ts=last_pulled_ts if only_if_newer else 0.0, max_turns=max_turns)
-    if only_if_newer and not turns:
+    meta = _read_recent_transcript_turns(
+        tp,
+        since_ts=last_pulled_ts if only_if_newer else 0.0,
+        max_turns=max_turns,
+        since_offset=prev_offset if only_if_newer else 0,
+        return_meta=True,
+    )
+    turns = meta["turns"]
+    new_offset = int(meta.get("new_offset") or tp_size)
+
+    if only_if_newer and not turns and not summary_changed:
         return {"ok": True, "has_updates": False, "desktop_conv_id": desktop_conv_id}
 
     if not turns and not cs_summary:
@@ -431,12 +596,16 @@ def pull_from_desktop(
     handoff_context = "\n".join(block_lines)
     session_data["_relay_handoff_context"] = handoff_context
 
-    max_turn_ts = max((float(t.get("ts") or 0.0) for t in turns), default=0.0)
-    now_ts = max(time.time(), tp_mtime, max_turn_ts)
+    max_turn_ts = max((_normalize_epoch_seconds(t.get("ts") or 0.0) for t in turns), default=0.0)
+    now_ts = max(time.time(), tp_mtime, min(max_turn_ts, time.time() + 60.0))
     if not isinstance(session_data.get("desktop_handoff"), dict):
         session_data["desktop_handoff"] = {}
     session_data["desktop_handoff"]["desktop_conv_id"] = desktop_conv_id
     session_data["desktop_handoff"]["last_pulled_ts"] = now_ts
+    session_data["desktop_handoff"]["last_pulled_offset"] = new_offset
+    session_data["desktop_handoff"]["last_pulled_path"] = tp
+    if cs_summary:
+        session_data["desktop_handoff"]["last_pulled_summary"] = cs_summary
 
     preview = ""
     for t in reversed(turns):

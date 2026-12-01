@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "feishu-bridge": {
+      "command": "python3",
+      "args": ["mcp/feishu_mcp_server.py"]
+    }
+  }
+}

@@ -13,14 +13,34 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-import config
+try:
+    import config as _bot_config  # type: ignore
+except Exception:
+    _bot_config = None
 
 SIDECAR_KEY = "feishu-bridge/feishu-bot-desktop"
 LEGACY_SIDECAR_KEY = "feishu-bridge/feishu-bot"
 
 
+def _get_antigravity_config_dir() -> str:
+    if _bot_config is not None and hasattr(_bot_config, "get_antigravity_config_dir"):
+        return _bot_config.get_antigravity_config_dir()
+    raw = os.getenv("ANTIGRAVITY_CONFIG_DIR", "").strip()
+    if raw:
+        return os.path.abspath(os.path.expanduser(raw))
+    return os.path.expanduser("~/.gemini/config")
+
+
 def find_agy() -> str:
-    return config.find_antigravity_bin() or shutil.which("agy") or ""
+    if _bot_config is not None and hasattr(_bot_config, "find_antigravity_bin"):
+        found = _bot_config.find_antigravity_bin()
+        if found:
+            return found
+    for name in ("agy", "antigravity"):
+        p = shutil.which(name)
+        if p:
+            return p
+    return ""
 
 
 def ensure_sidecar_config(config_dir: str, bot_dir: str, project_id: str = "", enable: bool = True) -> str:
@@ -57,11 +77,33 @@ def ensure_sidecar_config(config_dir: str, bot_dir: str, project_id: str = "", e
     sidecars[SIDECAR_KEY] = entry
 
     tmp_path = cfg_path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-        f.write("\n")
-    os.replace(tmp_path, cfg_path)
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.replace(tmp_path, cfg_path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
     return cfg_path
+
+
+def sync_plugin_dir_fallback(plugin_dir: str, cfg_dir: str, enable: bool = True) -> str:
+    """Ensure feishu-bridge plugin & sidecar files are installed under cfg_dir even when CLI `agy` is absent."""
+    plugins_root = os.path.join(cfg_dir, "plugins", "feishu-bridge")
+    if not enable:
+        if os.path.isdir(plugins_root):
+            shutil.rmtree(plugins_root, ignore_errors=True)
+        return plugins_root
+    os.makedirs(os.path.dirname(plugins_root), exist_ok=True)
+    shutil.copytree(plugin_dir, plugins_root, dirs_exist_ok=True)
+    copied_sh = os.path.join(plugins_root, "sidecars", "feishu-bot-desktop", "run_sidecar.sh")
+    if os.path.isfile(copied_sh):
+        os.chmod(copied_sh, 0o755)
+    return plugins_root
 
 
 def main():
@@ -78,8 +120,9 @@ def main():
 
     agy_bin = find_agy()
     print(f"[1/3] 仓库目录: {BASE_DIR}")
-    print(f"[1/3] Antigravity CLI/App 引擎: {agy_bin or '未检测到（请先安装 Antigravity / agy）'}")
+    print(f"[1/3] Antigravity CLI/App 引擎: {agy_bin or '未检测到独立 CLI（将使用目录直装模式注册桌面端插件）'}")
 
+    cli_installed = False
     if agy_bin:
         val = subprocess.run(
             [agy_bin, "plugin", "validate", "--strict", plugin_dir],
@@ -105,14 +148,23 @@ def main():
             print(f"[2/3] plugin install rc={inst.returncode}")
             if inst.stdout.strip():
                 print(inst.stdout.strip())
-            if inst.returncode != 0 and inst.stderr.strip():
-                print(inst.stderr.strip(), file=sys.stderr)
+            if inst.returncode == 0:
+                cli_installed = True
+            else:
+                if inst.stderr.strip():
+                    print(inst.stderr.strip(), file=sys.stderr)
+                print("⚠️ agy plugin install 返回非零退出码，回退至目录直装同步。", file=sys.stderr)
 
     if args.dry_run:
         print("[3/3] --dry-run 模式：跳过写入 ~/.gemini/config/config.json")
         return
 
-    cfg_dir = config.get_antigravity_config_dir()
+    cfg_dir = _get_antigravity_config_dir()
+    if args.disable or not cli_installed:
+        copied_dir = sync_plugin_dir_fallback(plugin_dir, cfg_dir, enable=(not args.disable))
+        action_txt = "已清理插件目录" if args.disable else "已同步桌面端插件目录"
+        print(f"[2/3] {action_txt}: {copied_dir}")
+
     cfg_path = ensure_sidecar_config(cfg_dir, BASE_DIR, project_id=args.project_id, enable=(not args.disable))
     state_label = "已停用" if args.disable else "已启用"
     print(f"[3/3] {state_label} 桌面端 Sidecar ({SIDECAR_KEY}): {cfg_path}")
