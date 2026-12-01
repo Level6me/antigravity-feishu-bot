@@ -487,10 +487,12 @@ configure_feishu_env_file() {
 # --- 3. 交互式 / 扫码配置飞书机器人凭据（零外部依赖，先配凭证再装依赖） ---
 configure_env=true
 if [ -f .env ]; then
-    read -p "⚠️ 检测到已存在 .env 配置文件，是否重新配置？[y/N]: " overwrite_env
-    if [[ ! "$overwrite_env" =~ ^[Yy]$ ]]; then
+    read -p "✅ 检测到已存在 .env 配置文件，是否沿用现有配置继续之前的部署？（输入 n 则重新配置）[Y/n]: " reuse_env
+    if [[ ! "$reuse_env" =~ ^[Nn]$ ]]; then
         configure_env=false
-        echo "⏭️ 跳过环境变量配置，使用现有 .env 文件。"
+        echo "⏭️ 沿用现有 .env 配置文件，继续后续部署。"
+    else
+        echo "🔄 将重新配置 .env 配置文件。"
     fi
 fi
 
