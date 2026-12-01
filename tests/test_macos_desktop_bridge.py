@@ -290,6 +290,27 @@ class TestDesktopBidirectionalBridge(unittest.TestCase):
         qr_text = feishu_qr_onboard.render_qr_terminal("https://accounts.feishu.cn/test")
         self.assertTrue(len(qr_text) > 0)
 
+        # Verify built-in zero-dependency pure-Python QR encoder matches ISO/IEC 18004 bit-for-bit
+        import qrcode
+        for sample_url in (
+            "https://accounts.feishu.cn/oauth/v1/app/registration?user_code=4TL5-Y7DG",
+            "https://accounts.feishu.cn/oauth/v1/app/registration?device=abc&x=" + "a" * 90,
+        ):
+            pure_m = feishu_qr_onboard._encode_qr_matrix_pure(sample_url)
+            matched = False
+            for mask_id in range(8):
+                ref_qr = qrcode.QRCode(
+                    error_correction=qrcode.constants.ERROR_CORRECT_L,
+                    border=0,
+                    mask_pattern=mask_id,
+                )
+                ref_qr.add_data(sample_url)
+                ref_qr.make(fit=True)
+                if pure_m == ref_qr.get_matrix():
+                    matched = True
+                    break
+            self.assertTrue(matched, f"Pure-Python QR matrix mismatch for len={len(sample_url)}")
+
         # Verify atomic env file writer preserves unrelated keys and updates credentials
         env_path = os.path.join(self.tmp.name, ".env.desktop")
         with open(env_path, "w", encoding="utf-8") as f:

@@ -5,6 +5,9 @@ Uses the official `https://accounts.feishu.cn/oauth/v1/app/registration` flow
 (`action=init` -> `action=begin` -> terminal QR code -> `action=poll`) to create
 a Feishu bot app with Bot capability enabled and obtain `FEISHU_APP_ID` / `FEISHU_APP_SECRET`
 automatically without manual Developer Console clicking.
+
+Includes a zero-dependency pure-Python ISO/IEC 18004 QR encoder (Version 1-12, Byte mode, ECC-L)
+so QR rendering works immediately before `pip install` runs.
 """
 from __future__ import annotations
 
@@ -18,12 +21,330 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 REGISTRATION_ENDPOINTS = {
     "feishu": "https://accounts.feishu.cn/oauth/v1/app/registration",
     "lark": "https://accounts.larksuite.com/oauth/v1/app/registration",
 }
+
+# ---------------------------------------------------------------------------
+# Pure-Python Zero-Dependency QR Code Encoder (ISO/IEC 18004, Versions 1..12, ECC-L)
+# ---------------------------------------------------------------------------
+
+# (version, total_codewords, ecc_per_block, blocks_g1, data_cw_g1, blocks_g2, data_cw_g2, alignment_centers)
+_QR_VER_TABLE: List[Tuple[int, int, int, int, int, int, int, Tuple[int, ...]]] = [
+    (1, 26, 7, 1, 19, 0, 0, ()),
+    (2, 44, 10, 1, 34, 0, 0, (6, 18)),
+    (3, 70, 15, 1, 55, 0, 0, (6, 22)),
+    (4, 100, 20, 1, 80, 0, 0, (6, 26)),
+    (5, 134, 26, 1, 108, 0, 0, (6, 30)),
+    (6, 172, 18, 2, 68, 0, 0, (6, 34)),
+    (7, 196, 20, 2, 78, 0, 0, (6, 22, 38)),
+    (8, 242, 24, 2, 97, 0, 0, (6, 24, 42)),
+    (9, 292, 30, 2, 116, 0, 0, (6, 26, 46)),
+    (10, 346, 18, 2, 68, 2, 69, (6, 28, 50)),
+    (11, 404, 20, 4, 81, 0, 0, (6, 30, 54)),
+    (12, 466, 24, 2, 92, 2, 93, (6, 32, 58)),
+]
+
+
+def _gf_mul(x: int, y: int) -> int:
+    z = 0
+    for i in range(7, -1, -1):
+        z = (z << 1) ^ ((z >> 7) * 0x11D)
+        if (y >> i) & 1:
+            z ^= x
+    return z
+
+
+def _rs_divisor(degree: int) -> List[int]:
+    result = [0] * (degree - 1) + [1]
+    root = 1
+    for _ in range(degree):
+        for j in range(degree):
+            result[j] = _gf_mul(result[j], root)
+            if j + 1 < degree:
+                result[j] ^= result[j + 1]
+        root = _gf_mul(root, 0x02)
+    return result
+
+
+def _rs_remainder(data: List[int], divisor: List[int]) -> List[int]:
+    result = [0] * len(divisor)
+    for b in data:
+        factor = b ^ result[0]
+        result = result[1:] + [0]
+        for i, coef in enumerate(divisor):
+            result[i] ^= _gf_mul(coef, factor)
+    return result
+
+
+def _encode_qr_matrix_pure(text: str) -> List[List[bool]]:
+    raw = text.encode("utf-8")
+    # Pick smallest version (1..12) whose capacity fits 4-bit mode + 8/16-bit count + payload
+    spec = None
+    for row in _QR_VER_TABLE:
+        ver = row[0]
+        data_cw_total = row[3] * row[4] + row[5] * row[6]
+        cc_bits = 8 if ver <= 9 else 16
+        bits_needed = 4 + cc_bits + len(raw) * 8
+        if bits_needed <= data_cw_total * 8:
+            spec = row
+            break
+    if spec is None:
+        raise ValueError("URL exceeds built-in QR Version 12 capacity")
+
+    ver, _tot_cw, ecc_len, g1_blocks, g1_data, g2_blocks, g2_data, align_pos = spec
+    data_cap_cw = g1_blocks * g1_data + g2_blocks * g2_data
+    cc_bits = 8 if ver <= 9 else 16
+
+    # Bit stream: Byte mode (0100), char count, data bytes, terminator, pad bytes
+    bits: List[int] = []
+
+    def _push(val: int, length: int) -> None:
+        for i in range(length - 1, -1, -1):
+            bits.append((val >> i) & 1)
+
+    _push(0b0100, 4)
+    _push(len(raw), cc_bits)
+    for b in raw:
+        _push(b, 8)
+    _push(0, min(4, data_cap_cw * 8 - len(bits)))
+    while len(bits) % 8 != 0:
+        bits.append(0)
+    pad_bytes = (0xEC, 0x11)
+    pad_idx = 0
+    while len(bits) < data_cap_cw * 8:
+        _push(pad_bytes[pad_idx % 2], 8)
+        pad_idx += 1
+
+    data_cws = [
+        sum(bits[i + b] << (7 - b) for b in range(8))
+        for i in range(0, len(bits), 8)
+    ]
+
+    # Split into RS blocks & interleave
+    divisor = _rs_divisor(ecc_len)
+    blocks_data: List[List[int]] = []
+    blocks_ecc: List[List[int]] = []
+    pos = 0
+    for count, size in ((g1_blocks, g1_data), (g2_blocks, g2_data)):
+        for _ in range(count):
+            blk = data_cws[pos : pos + size]
+            pos += size
+            blocks_data.append(blk)
+            blocks_ecc.append(_rs_remainder(blk, divisor))
+
+    interleaved: List[int] = []
+    max_d = max(len(b) for b in blocks_data)
+    for i in range(max_d):
+        for blk in blocks_data:
+            if i < len(blk):
+                interleaved.append(blk[i])
+    for i in range(ecc_len):
+        for ecc in blocks_ecc:
+            interleaved.append(ecc[i])
+
+    # Build matrix
+    size = ver * 4 + 17
+    modules = [[False] * size for _ in range(size)]
+    is_func = [[False] * size for _ in range(size)]
+
+    def _set_func(x: int, y: int, val: bool) -> None:
+        modules[y][x] = val
+        is_func[y][x] = True
+
+    def _draw_finder(cx: int, cy: int) -> None:
+        for dy in range(-4, 5):
+            for dx in range(-4, 5):
+                xx, yy = cx + dx, cy + dy
+                if 0 <= xx < size and 0 <= yy < size:
+                    dist = max(abs(dx), abs(dy))
+                    _set_func(xx, yy, dist != 2 and dist != 4)
+
+    _draw_finder(3, 3)
+    _draw_finder(size - 4, 3)
+    _draw_finder(3, size - 4)
+
+    # Alignment patterns
+    for cy in align_pos:
+        for cx in align_pos:
+            if (cx == 6 and cy == 6) or (cx == 6 and cy == size - 7) or (cx == size - 7 and cy == 6):
+                continue
+            for dy in range(-2, 3):
+                for dx in range(-2, 3):
+                    _set_func(cx + dx, cy + dy, max(abs(dx), abs(dy)) != 1)
+
+    # Timing patterns & dark module
+    for i in range(8, size - 8):
+        val = (i % 2 == 0)
+        if not is_func[6][i]:
+            _set_func(i, 6, val)
+        if not is_func[i][6]:
+            _set_func(6, i, val)
+    _set_func(8, size - 8, True)
+
+    # Reserve format & version info slots
+    for i in range(9):
+        if i != 6:
+            is_func[8][i] = True
+            is_func[i][8] = True
+    for i in range(8):
+        is_func[8][size - 1 - i] = True
+        is_func[size - 1 - i][8] = True
+    if ver >= 7:
+        for a in range(6):
+            for b in range(3):
+                is_func[a][size - 11 + b] = True
+                is_func[size - 11 + b][a] = True
+
+    # Place codewords zig-zag
+    all_bits: List[int] = []
+    for cw in interleaved:
+        for b in range(7, -1, -1):
+            all_bits.append((cw >> b) & 1)
+    bit_idx = 0
+    right = size - 1
+    while right >= 1:
+        if right == 6:
+            right = 5
+        upward = (((size - 1 - right) // 2) % 2 == 0) if right > 6 else (((size - 2 - right) // 2) % 2 == 0)
+        for vert in range(size):
+            y = (size - 1 - vert) if upward else vert
+            for j in range(2):
+                x = right - j
+                if not is_func[y][x] and bit_idx < len(all_bits):
+                    modules[y][x] = bool(all_bits[bit_idx])
+                    bit_idx += 1
+        right -= 2
+
+    def _draw_format_and_version(mask_id: int, grid: List[List[bool]]) -> None:
+        # ECC Level L = 01; bit 14 (MSB) -> (8,0) .. bit 0 (LSB) -> (0,8)
+        fmt_data = (0b01 << 3) | mask_id
+        rem = fmt_data
+        for _ in range(10):
+            rem = (rem << 1) ^ ((rem >> 9) * 0x537)
+        fmt_bits = ((fmt_data << 10) | rem) ^ 0x5412
+        for i in range(6):
+            grid[8][i] = bool((fmt_bits >> (14 - i)) & 1)
+        grid[8][7] = bool((fmt_bits >> 8) & 1)
+        grid[8][8] = bool((fmt_bits >> 7) & 1)
+        grid[7][8] = bool((fmt_bits >> 6) & 1)
+        for i in range(6):
+            grid[5 - i][8] = bool((fmt_bits >> (5 - i)) & 1)
+        for i in range(7):
+            grid[size - 1 - i][8] = bool((fmt_bits >> (14 - i)) & 1)
+        for i in range(8):
+            grid[8][size - 8 + i] = bool((fmt_bits >> (7 - i)) & 1)
+
+        if ver >= 7:
+            vrem = ver
+            for _ in range(12):
+                vrem = (vrem << 1) ^ ((vrem >> 11) * 0x1F25)
+            vbits = (ver << 12) | vrem
+            for i in range(18):
+                val = bool((vbits >> i) & 1)
+                a, b = i // 3, i % 3
+                grid[a][size - 11 + b] = val
+                grid[size - 11 + b][a] = val
+
+    def _apply_mask(mask_id: int) -> List[List[bool]]:
+        g = [row[:] for row in modules]
+        for y in range(size):
+            for x in range(size):
+                if is_func[y][x]:
+                    continue
+                if mask_id == 0:
+                    inv = (x + y) % 2 == 0
+                elif mask_id == 1:
+                    inv = y % 2 == 0
+                elif mask_id == 2:
+                    inv = x % 3 == 0
+                elif mask_id == 3:
+                    inv = (x + y) % 3 == 0
+                elif mask_id == 4:
+                    inv = (y // 2 + x // 3) % 2 == 0
+                elif mask_id == 5:
+                    inv = ((x * y) % 2 + (x * y) % 3) == 0
+                elif mask_id == 6:
+                    inv = ((x * y) % 2 + (x * y) % 3) % 2 == 0
+                else:
+                    inv = ((x + y) % 2 + (x * y) % 3) % 2 == 0
+                if inv:
+                    g[y][x] = not g[y][x]
+        _draw_format_and_version(mask_id, g)
+        return g
+
+    def _penalty(g: List[List[bool]]) -> int:
+        pen = 0
+        for r in range(size):
+            run = 1
+            for c in range(1, size):
+                if g[r][c] == g[r][c - 1]:
+                    run += 1
+                    if run == 5:
+                        pen += 3
+                    elif run > 5:
+                        pen += 1
+                else:
+                    run = 1
+        for c in range(size):
+            run = 1
+            for r in range(1, size):
+                if g[r][c] == g[r - 1][c]:
+                    run += 1
+                    if run == 5:
+                        pen += 3
+                    elif run > 5:
+                        pen += 1
+                else:
+                    run = 1
+        for r in range(size - 1):
+            for c in range(size - 1):
+                col = g[r][c]
+                if col == g[r][c + 1] == g[r + 1][c] == g[r + 1][c + 1]:
+                    pen += 3
+        return pen
+
+    best_grid = _apply_mask(0)
+    best_pen = _penalty(best_grid)
+    for m_id in range(1, 8):
+        cand = _apply_mask(m_id)
+        p = _penalty(cand)
+        if p < best_pen:
+            best_pen = p
+            best_grid = cand
+    return best_grid
+
+
+def _matrix_to_half_blocks(matrix: List[List[bool]], border: int = 2) -> str:
+    n = len(matrix)
+    padded: List[List[bool]] = []
+    full_w = n + border * 2
+    for _ in range(border):
+        padded.append([False] * full_w)
+    for row in matrix:
+        padded.append([False] * border + row + [False] * border)
+    for _ in range(border):
+        padded.append([False] * full_w)
+
+    lines: List[str] = []
+    for r in range(0, len(padded), 2):
+        top_row = padded[r]
+        bot_row = padded[r + 1] if r + 1 < len(padded) else [False] * full_w
+        chars = []
+        for top, bot in zip(top_row, bot_row):
+            if top and bot:
+                chars.append(" ")
+            elif top and not bot:
+                chars.append("▄")
+            elif not top and bot:
+                chars.append("▀")
+            else:
+                chars.append("█")
+        lines.append("".join(chars))
+    return "\n".join(lines)
 
 
 def _post_form(url: str, params: Dict[str, str], *, timeout: float = 10.0) -> Tuple[int, Dict[str, Any]]:
@@ -48,32 +369,14 @@ def _post_form(url: str, params: Dict[str, str], *, timeout: float = 10.0) -> Tu
 
 
 def render_qr_terminal(url: str) -> str:
-    """Render a compact Unicode half-block QR code for terminal display."""
+    """Render a compact Unicode half-block QR code (uses `qrcode`, `qrencode`, or built-in pure-Python encoder)."""
     try:
         import qrcode  # type: ignore
 
         qr = qrcode.QRCode(border=2)
         qr.add_data(url)
         qr.make(fit=True)
-        matrix = qr.get_matrix()
-        rows = len(matrix)
-        lines = []
-        # Pair 2 vertical modules per terminal row using Unicode half-blocks
-        for r in range(0, rows, 2):
-            row_chars = []
-            top_row = matrix[r]
-            bot_row = matrix[r + 1] if r + 1 < rows else [False] * len(top_row)
-            for top, bot in zip(top_row, bot_row):
-                if top and bot:
-                    row_chars.append(" ")
-                elif top and not bot:
-                    row_chars.append("▄")
-                elif not top and bot:
-                    row_chars.append("▀")
-                else:
-                    row_chars.append("█")
-            lines.append("".join(row_chars))
-        return "\n".join(lines)
+        return _matrix_to_half_blocks(qr.get_matrix(), border=0)
     except Exception:
         pass
 
@@ -90,7 +393,12 @@ def render_qr_terminal(url: str) -> str:
                 return proc.stdout.rstrip()
         except Exception:
             pass
-    return ""
+
+    try:
+        matrix = _encode_qr_matrix_pure(url)
+        return _matrix_to_half_blocks(matrix, border=2)
+    except Exception:
+        return ""
 
 
 def write_env_credentials(env_path: str, app_id: str, app_secret: str, *, flavor: str = "") -> str:
@@ -177,7 +485,7 @@ def run_qr_registration(
         if qr_art:
             print(qr_art)
         else:
-            print("（当前终端未安装 qrcode，可直接复制下方链接到飞书或浏览器打开）")
+            print("（可直接复制下方链接到飞书或浏览器打开）")
         print(f"\n🔗 授权链接: {verify_url}")
         if user_code:
             print(f"🔑 确认码: {user_code}")

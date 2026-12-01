@@ -422,7 +422,22 @@ configure_feishu_env_file() {
     return 0
 }
 
-# --- 3. 配置虚拟环境与依赖（置于扫码配置之前，确保 qrcode 依赖就绪） ---
+# --- 3. 交互式 / 扫码配置飞书机器人凭据（零外部依赖，先配凭证再装依赖） ---
+configure_env=true
+if [ -f .env ]; then
+    read -p "⚠️ 检测到已存在 .env 配置文件，是否重新配置？[y/N]: " overwrite_env
+    if [[ ! "$overwrite_env" =~ ^[Yy]$ ]]; then
+        configure_env=false
+        echo "⏭️ 跳过环境变量配置，使用现有 .env 文件。"
+    fi
+fi
+
+if [ "$configure_env" = true ]; then
+    configure_feishu_env_file ".env" || exit 1
+fi
+echo ""
+
+# --- 4. 配置虚拟环境与依赖（含多镜像源自动回退） ---
 echo "📦 开始配置 Python 虚拟环境并安装依赖..."
 if [ ! -d "venv" ]; then
     if ! python3 -m venv venv; then
@@ -441,28 +456,39 @@ else
 fi
 
 source venv/bin/activate
-pip install --upgrade pip
-if [ -f requirements.txt ]; then
-    pip install -r requirements.txt
-else
-    pip install lark-oapi qrcode
-fi
-echo "✅ 依赖安装完成。"
-echo ""
 
-# --- 4. 交互式 / 扫码配置飞书机器人凭据 ---
-configure_env=true
-if [ -f .env ]; then
-    read -p "⚠️ 检测到已存在 .env 配置文件，是否重新配置？[y/N]: " overwrite_env
-    if [[ ! "$overwrite_env" =~ ^[Yy]$ ]]; then
-        configure_env=false
-        echo "⏭️ 跳过环境变量配置，使用现有 .env 文件。"
+install_pip_requirements() {
+    local req_args=()
+    if [ -f requirements.txt ]; then
+        req_args=(-r requirements.txt)
+    else
+        req_args=(lark-oapi qrcode pydantic pydantic-settings aiosqlite)
     fi
-fi
 
-if [ "$configure_env" = true ]; then
-    configure_feishu_env_file ".env" || exit 1
-fi
+    # 尝试默认 pip 源；失败后自动切换官方 PyPI、清华源、阿里云源（忽略可能不可达的本地 pip.conf 源或坏代理）
+    if pip install "${req_args[@]}"; then
+        return 0
+    fi
+    echo "⚠️ 默认 pip 源安装失败，正在自动切换备用镜像源重试..."
+    for mirror in \
+        "https://pypi.org/simple" \
+        "https://pypi.tuna.tsinghua.edu.cn/simple" \
+        "https://mirrors.aliyun.com/pypi/simple"; do
+        echo "🔄 尝试使用镜像源: ${mirror}"
+        if env -u PIP_INDEX_URL -u PIP_EXTRA_INDEX_URL PIP_CONFIG_FILE=/dev/null pip install --retries 2 --timeout 20 -i "$mirror" "${req_args[@]}"; then
+            return 0
+        fi
+    done
+
+    echo "❌ 所有镜像源均安装失败。常见排查："
+    echo "   1) 检查当前终端是否设置了无效的 http_proxy / https_proxy；"
+    echo "   2) 若为 macOS Python.org 安装包，请先运行 /Applications/Python\\ 3.*/Install\\ Certificates.command。"
+    return 1
+}
+
+pip install --upgrade pip || true
+install_pip_requirements || exit 1
+echo "✅ 依赖安装完成。"
 echo ""
 
 # --- 5. 按版本启动并区分服务名 ---
