@@ -374,24 +374,75 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
             self.assertIsNotNone(upd)
             self.assertIn("桌面端任务执行完毕", upd["summary_preview"])
 
-            # Slash command checks: /desktop list|search|tree|cron|notify on
+            # Slash command checks: /desktop list (interactive card) + search|tree|cron|notify on
             replies = []
+            cards_sent = []
 
             async def _run_slash():
                 with patch("commands.is_admin", return_value=True), \
                      patch("commands.send_reply_sdk", side_effect=lambda mid, txt: replies.append(txt)), \
+                     patch("commands.send_interactive_card_sdk", side_effect=lambda mid, c: cards_sent.append(c)), \
                      patch("commands.save_session_async", return_value=None):
                     for cmd in ("/desktop list", "/desktop search socat", "/desktop tree", "/desktop cron", "/desktop notify on"):
                         handled, _ = await commands.handle_slash_command(cmd, "m", "oc_1", sdata, {}, {}, None)
                         self.assertTrue(handled)
 
             asyncio.run(_run_slash())
+            self.assertEqual(len(cards_sent), 1)
+            list_card_str = json.dumps(cards_sent[0], ensure_ascii=False)
+            self.assertTrue(cards_sent[0]["config"].get("update_multi"))
+            self.assertIn("Antigravity 桌面端会话总控面板", list_card_str)
+            self.assertIn("OpenWrt 排查", list_card_str)
+            self.assertIn("desktop_bind", list_card_str)
+            self.assertIn("desktop_pull", list_card_str)
+
             joined = "\n".join(replies)
-            self.assertIn("OpenWrt 排查", joined)
             self.assertIn("socat", joined)
             self.assertIn("Agent 会话树", joined)
             self.assertIn("每日巡检", joined)
             self.assertTrue(sdata.get("desktop_notify"))
+
+            # Card panel tabs & interactive callback actions
+            from card_builder import CardBuilder
+            from handlers import desktop_actions
+
+            convs_many = [
+                {"id": f"conv-{i:04d}-aaaa-bbbb-cccc-dddddddddddd", "title": f"桌面会话 {i}", "run_state": "RUN_STATE_RUNNING" if i == 1 else "RUN_STATE_IDLE"}
+                for i in range(1, 8)
+            ]
+            p1_card = CardBuilder.build_desktop_panel_card(convs_many, page=1, bound_conv_id=convs_many[0]["id"])
+            self.assertIn("第 1 / 2 页", json.dumps(p1_card, ensure_ascii=False))
+            tree_card = CardBuilder.build_desktop_panel_card(convs_many, active_tab="tree", agent_tree=tree)
+            self.assertIn("桌面端 Agent 执行树", json.dumps(tree_card, ensure_ascii=False))
+            tools_card = CardBuilder.build_desktop_panel_card(convs_many, active_tab="tools", bound_conv_id=cid1)
+            tools_str = json.dumps(tools_card, ensure_ascii=False)
+            self.assertIn("desktop_search_submit", tools_str)
+            self.assertIn("desktop_send_submit", tools_str)
+
+            async def _run_card_cb():
+                patched_cards = []
+                store_sess = {"desktop_notify": False, "desktop_auto_pull": False}
+
+                async def _fake_get_sess(_cid):
+                    return store_sess
+
+                async def _fake_save_sess(_cid, d):
+                    store_sess.update(d)
+
+                with patch.object(desktop_actions, "is_admin", return_value=True), \
+                     patch.object(desktop_actions, "get_session_async", side_effect=_fake_get_sess), \
+                     patch.object(desktop_actions, "save_session_async", side_effect=_fake_save_sess), \
+                     patch.object(desktop_actions, "patch_interactive_card_sdk", side_effect=lambda mid, c: patched_cards.append(c)):
+                    c_out = await desktop_actions._render_desktop_card("oc_1", "om_card_1", active_tab="list", do_patch=True)
+                    self.assertIn("OpenWrt 排查", json.dumps(c_out, ensure_ascii=False))
+                    self.assertEqual(len(patched_cards), 1)
+                    self.assertIsNone(desktop_actions.handle_desktop_card_action({"action": "other"}, "oc_1", "om_card_1"))
+                    resp_empty = desktop_actions.handle_desktop_card_action(
+                        {"action": "desktop_send_submit"}, "oc_1", "om_card_1", form_value={"prompt_text": "   "}
+                    )
+                    self.assertIsNotNone(resp_empty)
+
+            asyncio.run(_run_card_cb())
 
     def test_p2_macos_desktop_tools_plugin_and_cli_isolation(self) -> None:
         from unittest.mock import MagicMock

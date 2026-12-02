@@ -158,18 +158,27 @@ class TestDesktopBidirectionalBridge(unittest.TestCase):
         import send_to_feishu
 
         sent_replies = []
+        sent_cards = []
         session_data = {"project": self.proj_dir}
 
         async def _run():
             with patch("commands.is_admin", return_value=True), \
                  patch("commands.send_reply_sdk", side_effect=lambda mid, txt: sent_replies.append(txt)), \
+                 patch("commands.send_interactive_card_sdk", side_effect=lambda mid, card: sent_cards.append(card)), \
                  patch("commands.save_session_async", return_value=None), \
                  patch.dict(os.environ, {
                      "ANTIGRAVITY_DESKTOP_HOME": self.desktop_home,
                      "ANTIGRAVITY_CONFIG_DIR": self.cfg_dir,
                  }, clear=False):
+                handled0, _ = await commands.handle_slash_command(
+                    "/desktop", "msg_0", "oc_chat_1", session_data, {}, {}, None
+                )
+                self.assertTrue(handled0)
+                self.assertEqual(len(sent_cards), 1)
+                self.assertIn("Antigravity 桌面端会话总控面板", json.dumps(sent_cards[-1], ensure_ascii=False))
+
                 handled1, _ = await commands.handle_slash_command(
-                    "/desktop", "msg_1", "oc_chat_1", session_data, {}, {}, None
+                    "/desktop handoff", "msg_1", "oc_chat_1", session_data, {}, {}, None
                 )
                 self.assertTrue(handled1)
                 self.assertIn("feishu_handoff.md", sent_replies[-1])

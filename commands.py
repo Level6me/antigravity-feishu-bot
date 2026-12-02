@@ -1882,20 +1882,22 @@ async def handle_slash_command(user_text, message_id, chat_id, session_data, run
             await asyncio.get_running_loop().run_in_executor(None, lambda: send_reply_sdk(message_id, msg))
             return True, user_text
 
-        if sub_head == "list":
-            convs = await asyncio.get_running_loop().run_in_executor(
-                None, lambda: list_desktop_conversations(limit=12)
+        if not raw_arg or sub_head in ("list", "panel"):
+            loop = asyncio.get_running_loop()
+            convs = await loop.run_in_executor(None, lambda: list_desktop_conversations(limit=40))
+            ls_health = await loop.run_in_executor(None, lambda: probe_desktop_ls_health(timeout=0.3))
+            bound_cid = str(link.get("desktop_conv_id") or "").strip()
+            panel_card = CardBuilder.build_desktop_panel_card(
+                convs,
+                active_tab="list",
+                filter_mode="all",
+                page=1,
+                bound_conv_id=bound_cid,
+                ls_health=ls_health,
+                auto_pull=bool(session_data.get("desktop_auto_pull")),
+                notify_on=bool(session_data.get("desktop_notify")),
             )
-            if not convs:
-                msg = "📭 未发现 Antigravity 桌面端会话记录。"
-            else:
-                lines = [f"🖥️ **Antigravity 桌面端近期会话（共 {len(convs)} 条）**：\n"]
-                for idx, c in enumerate(convs, 1):
-                    st_icon = "🟢" if c.get("run_state") == "RUN_STATE_RUNNING" else "⚪"
-                    lines.append(f"{idx}. {st_icon} `{c['id'][:8]}` — {c['title']}")
-                lines.append("\n💡 使用 `/desktop bind <前8位ID>` 绑定会话，`/desktop send <内容>` 续聊，`/desktop search <关键词>` 全文检索。")
-                msg = "\n".join(lines)
-            await asyncio.get_running_loop().run_in_executor(None, lambda: send_reply_sdk(message_id, msg))
+            await loop.run_in_executor(None, lambda: send_interactive_card_sdk(message_id, panel_card))
             return True, user_text
 
         if sub_head == "search":
@@ -2031,8 +2033,9 @@ async def handle_slash_command(user_text, message_id, chat_id, session_data, run
             )
             return True, user_text
 
+        handoff_instruction = sub_tail if sub_head in ("handoff", "new") else raw_arg
         res = await asyncio.get_running_loop().run_in_executor(
-            None, lambda: handoff_to_desktop(chat_id, session_data, extra_instruction=raw_arg)
+            None, lambda: handoff_to_desktop(chat_id, session_data, extra_instruction=handoff_instruction)
         )
         await save_session_async(chat_id, session_data)
 

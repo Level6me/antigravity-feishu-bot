@@ -331,7 +331,7 @@ def build_help_card(is_admin_user: bool = False, plugins=None, active_tab: str =
                 "tag": "markdown",
                 "content": (
                     "⚡ **系统管理、ACP 与生态扩展：**\n"
-                    "• `/desktop [任务|list|search|bind|send|tree|cron|status|auto on|off|notify on|off]` : Antigravity 桌面端全功能联动（接力、检索、续聊、子 Agent 树、完成自动推送）\n"
+                    "• `/desktop [handoff|list|search|bind|send|tree|cron|status|任务]` : 打开 Antigravity 桌面端交互总控面板（带参数或 `handoff` 直接接力新会话）\n"
                     "• `/pull`（或 `/pull-desktop`）: 从关联的桌面端会话拉回最新对话与进展到飞书\n"
                     "• `/steer <追加内容>` : 向运行中的 ACP 会话排队追加指令（当前回合结束后自动续跑，无需 `/stop`）\n"
                     "• `/plugin [reload]` : 管理**机器人扩展插件**（查看、GitHub 安装与热重载）\n"
