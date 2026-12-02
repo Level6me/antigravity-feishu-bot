@@ -67,11 +67,9 @@ def build_dir_browser_card(
     branch_badge = f"  ·  🌿 `{active_branch}`" if active_branch else ""
 
     if desktop_mode:
-        root_label = "⚙️ **项目根目录（跟随桌面端）**" if following_desktop_root else "⚙️ **新建/克隆默认目录**"
         header_md = (
-            "🖥️ **项目列表来源**：Antigravity 桌面端项目库（与桌面端双向同步）\n"
             f"📂 **当前活跃工作区**：`{active_project_path}`{branch_badge}\n"
-            f"{root_label}：`{proj_root}`"
+            f"⚙️ **项目根目录**：`{proj_root}`"
         )
     else:
         header_md = (
@@ -310,12 +308,12 @@ def build_dir_browser_card(
 
             if not all_projects and active_form != "import":
                 title_md = (
-                    "📭 *当前 Antigravity 桌面端尚未添加任何项目；以下已自动发现你的桌面历史工作区与本地代码仓库，点击「➕ 导入并切换」即可一键同步至桌面端：*\n\n"
-                    f"📥 **可一键导入的本地项目** (第 {page}/{total_pages} 页 · 共 {total_items} 个)："
+                    "📭 *尚未添加项目，已自动发现以下本地项目，点击「➕ 导入并切换」即可使用：*\n\n"
+                    f"📥 **可导入的本地项目** (第 {page}/{total_pages} 页 · 共 {total_items} 个)："
                 )
             else:
                 title_md = (
-                    f"📥 **发现可一键导入至 Antigravity 桌面端的本地项目** (第 {page}/{total_pages} 页 · 共 {total_items} 个)："
+                    f"📥 **可导入的本地项目** (第 {page}/{total_pages} 页 · 共 {total_items} 个)："
                 )
             elements.append({"tag": "markdown", "content": title_md})
 
@@ -397,9 +395,9 @@ def build_dir_browser_card(
                 elements.append({"tag": "action", "actions": page_actions})
         else:
             empty_tip = (
-                "✅ *常用代码目录与桌面历史工作区中的本地项目均已导入，或暂未发现新项目；可点击上方「➕ 新建 / 克隆项目」手动输入目录路径。*"
+                "✅ *暂未发现更多可导入的本地项目；可点击上方「➕ 新建 / 克隆」手动输入目录路径。*"
                 if active_form == "import"
-                else "📭 *当前 Antigravity 桌面端尚未添加任何项目，请点击上方「➕ 新建 / 克隆项目」输入项目名、Git 仓库地址或已有本地目录即可添加并同步至桌面端！*"
+                else "📭 *暂无项目，点击上方「➕ 新建 / 克隆」输入项目名、Git 地址或已有目录即可添加。*"
             )
             elements.append({"tag": "markdown", "content": empty_tip})
     elif all_projects:
@@ -409,7 +407,7 @@ def build_dir_browser_card(
         page = max(1, min(int(recent_page or 1), total_pages))
 
         list_title = (
-            f"🖥️ **Antigravity 桌面端项目列表** (第 {page}/{total_pages} 页 · 共 {total_items} 个)："
+            f"📁 **项目列表** (第 {page}/{total_pages} 页 · 共 {total_items} 个)："
             if desktop_mode
             else f"📁 **项目选择列表** (第 {page}/{total_pages} 页 · 共 {total_items} 个，常用置顶)："
         )
@@ -535,7 +533,7 @@ def build_dir_browser_card(
             })
     else:
         empty_tip = (
-            "📭 *当前 Antigravity 桌面端尚未添加任何项目，请点击上方「➕ 新建 / 克隆项目」输入项目名、Git 仓库地址或已有本地目录即可添加并同步至桌面端！*"
+            "📭 *暂无项目，点击上方「➕ 新建 / 克隆」输入项目名、Git 地址或已有目录即可添加。*"
             if desktop_mode
             else "📭 *当前没有可用的项目，请点击上方「➕ 新建 / 克隆项目」创建！*"
         )
