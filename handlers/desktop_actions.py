@@ -19,6 +19,7 @@ from utils.desktop_bridge import (
     continue_desktop_conversation,
     get_desktop_agent_tree,
     handoff_to_desktop,
+    launch_desktop_app,
     list_desktop_conversations,
     probe_desktop_ls_health,
     pull_from_desktop,
@@ -38,6 +39,7 @@ _DESKTOP_ACTIONS = frozenset({
     "desktop_toggle_notify",
     "desktop_toggle_auto",
     "desktop_handoff_new",
+    "desktop_launch_app",
     "desktop_search_submit",
     "desktop_search_clear",
     "desktop_send_submit",
@@ -279,6 +281,31 @@ def handle_desktop_card_action(
             )
 
         return _respond_sync_or_patch(_do_toggle, card_message_id, "已切换联动开关", "success")
+
+    if action == "desktop_launch_app":
+        async def _do_launch(do_patch: bool):
+            res = await asyncio.get_running_loop().run_in_executor(
+                None, lambda: launch_desktop_app(wait_ready_sec=2.5)
+            )
+            if res.get("ok"):
+                notice = res.get("message") or "已启动 Antigravity 桌面端。"
+                lvl = "success"
+            else:
+                notice = res.get("reason") or "启动桌面端 Antigravity 失败。"
+                lvl = "error"
+            return await _render_desktop_card(
+                chat_id,
+                card_message_id,
+                active_tab=tab,
+                filter_mode=f_mode,
+                page=page,
+                search_query=query,
+                notice=notice,
+                notice_level=lvl,
+                do_patch=do_patch,
+            )
+
+        return _respond_sync_or_patch(_do_launch, card_message_id, "🚀 正在启动桌面端 Antigravity...", "info")
 
     if action == "desktop_handoff_new":
         async def _do_handoff(do_patch: bool):

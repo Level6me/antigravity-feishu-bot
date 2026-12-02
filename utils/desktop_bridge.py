@@ -103,33 +103,256 @@ def resolve_desktop_ls_credentials() -> Tuple[str, str]:
     return addr, csrf
 
 
-def probe_desktop_ls_health(timeout: float = 0.35) -> Dict[str, Any]:
-    """Quick loopback TCP reachability check for Antigravity Desktop LS."""
+def find_desktop_app_path() -> Optional[str]:
+    """Locate the Antigravity Desktop GUI application bundle or executable."""
+    explicit = os.environ.get("ANTIGRAVITY_DESKTOP_APP", "").strip()
+    if explicit:
+        exp = os.path.abspath(os.path.expanduser(explicit))
+        if os.path.exists(exp):
+            return exp
+
+    if sys.platform == "darwin":
+        home = os.path.expanduser("~")
+        for cand in (
+            "/Applications/Antigravity.app",
+            os.path.join(home, "Applications", "Antigravity.app"),
+        ):
+            if os.path.exists(cand):
+                return cand
+        return None
+
+    if sys.platform.startswith("linux"):
+        found = shutil.which("antigravity")
+        if found and os.path.isfile(found):
+            return found
+    return None
+
+
+def is_desktop_app_running(timeout: float = 1.5) -> bool:
+    """Detect whether the Antigravity Desktop GUI application process is currently running."""
+    try:
+        if sys.platform == "darwin":
+            proc = subprocess.run(
+                ["ps", "-axo", "comm,args"],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            if proc.returncode != 0:
+                return False
+            for raw_line in (proc.stdout or "").splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if "Antigravity.app/Contents/MacOS/" in line:
+                    return True
+                parts = line.split(None, 1)
+                comm = os.path.basename(parts[0]) if parts else ""
+                if comm == "Antigravity" and "Helper" not in line and "feishu-bot" not in line:
+                    return True
+            return False
+
+        if sys.platform.startswith("linux"):
+            proc = subprocess.run(
+                ["ps", "-eo", "comm,args"],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            if proc.returncode != 0:
+                return False
+            for raw_line in (proc.stdout or "").splitlines():
+                line = raw_line.strip()
+                if not line or "feishu-bot" in line or "language_server" in line:
+                    continue
+                parts = line.split(None, 1)
+                comm = os.path.basename(parts[0]).lower() if parts else ""
+                args_str = parts[1] if len(parts) > 1 else ""
+                if comm == "antigravity" and "--type=" not in args_str:
+                    return True
+            return False
+    except Exception as exc:
+        log.debug(f"[DesktopBridge] Failed to detect desktop app process: {exc}")
+    return False
+
+
+def probe_desktop_ls_health(timeout: float = 0.35, *, check_app_process: bool = True) -> Dict[str, Any]:
+    """Quick loopback TCP reachability check for Antigravity Desktop LS + GUI process status."""
     import socket
 
     addr, csrf = resolve_desktop_ls_credentials()
     sidecar_active = bool(os.environ.get("ANTIGRAVITY_EXECUTABLE_DATA_DIR", "").strip())
     result: Dict[str, Any] = {
         "online": False,
+        "app_running": False,
         "ls_address": addr,
         "has_csrf": bool(csrf),
         "sidecar_active": sidecar_active,
     }
-    if not addr:
-        return result
+    if addr:
+        clean = re.sub(r"^https?://", "", addr).split("/", 1)[0].strip()
+        host, _, port_s = clean.rpartition(":")
+        if port_s.isdigit():
+            host = host.strip("[]") or "127.0.0.1"
+            port = int(port_s)
+            try:
+                with socket.create_connection((host, port), timeout=timeout):
+                    result["online"] = True
+            except Exception:
+                result["online"] = False
 
-    clean = re.sub(r"^https?://", "", addr).split("/", 1)[0].strip()
-    host, _, port_s = clean.rpartition(":")
-    if not port_s.isdigit():
-        return result
-    host = host.strip("[]") or "127.0.0.1"
-    port = int(port_s)
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            result["online"] = True
-    except Exception:
-        result["online"] = False
+    if result["online"]:
+        result["app_running"] = True
+    elif check_app_process and config.is_desktop_flavor():
+        result["app_running"] = is_desktop_app_running()
     return result
+
+
+def launch_desktop_app(project_path: str = "", *, wait_ready_sec: float = 2.5) -> Dict[str, Any]:
+    """Launch Antigravity Desktop GUI application when not running (or focus it if already active).
+
+    Strictly active in Desktop flavor (`config.is_desktop_flavor()`).
+    """
+    if not config.is_desktop_flavor():
+        return {
+            "ok": False,
+            "already_running": False,
+            "started": False,
+            "app_running": False,
+            "ls_online": False,
+            "app_path": "",
+            "project_dir": "",
+            "message": "",
+            "reason": "仅在 Antigravity 桌面端模式下支持启动桌面端应用。",
+        }
+
+    valid_proj = ""
+    raw_proj = (project_path or "").strip()
+    if raw_proj and raw_proj not in ("默认", "Default"):
+        cand_proj = os.path.abspath(os.path.expanduser(raw_proj))
+        if os.path.isdir(cand_proj):
+            valid_proj = cand_proj
+            register_project_in_desktop(valid_proj)
+
+    was_running = is_desktop_app_running()
+    app_path = find_desktop_app_path()
+
+    if sys.platform == "darwin":
+        app_target = app_path if app_path else "Antigravity"
+        cmd = ["open", "-a", app_target]
+        if valid_proj:
+            cmd.append(valid_proj)
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout or "open -a Antigravity 启动失败").strip()[:240]
+                return {
+                    "ok": False,
+                    "already_running": was_running,
+                    "started": False,
+                    "app_running": was_running,
+                    "ls_online": False,
+                    "app_path": app_target,
+                    "project_dir": valid_proj,
+                    "message": "",
+                    "reason": f"启动桌面端 Antigravity 失败：{err}",
+                }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "already_running": was_running,
+                "started": False,
+                "app_running": was_running,
+                "ls_online": False,
+                "app_path": app_target,
+                "project_dir": valid_proj,
+                "message": "",
+                "reason": f"启动桌面端 Antigravity 异常：{exc}",
+            }
+    elif sys.platform.startswith("linux"):
+        if not app_path:
+            return {
+                "ok": False,
+                "already_running": was_running,
+                "started": False,
+                "app_running": was_running,
+                "ls_online": False,
+                "app_path": "",
+                "project_dir": valid_proj,
+                "message": "",
+                "reason": "未找到 Antigravity 桌面端可执行程序（可设置环境变量 `ANTIGRAVITY_DESKTOP_APP`）。",
+            }
+        cmd = [app_path] + ([valid_proj] if valid_proj else [])
+        try:
+            subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "already_running": was_running,
+                "started": False,
+                "app_running": was_running,
+                "ls_online": False,
+                "app_path": app_path,
+                "project_dir": valid_proj,
+                "message": "",
+                "reason": f"启动桌面端 Antigravity 异常：{exc}",
+            }
+    else:
+        return {
+            "ok": False,
+            "already_running": was_running,
+            "started": False,
+            "app_running": was_running,
+            "ls_online": False,
+            "app_path": app_path or "",
+            "project_dir": valid_proj,
+            "message": "",
+            "reason": f"当前宿主机平台（`{sys.platform}`）暂不支持一键启动桌面端 Antigravity。",
+        }
+
+    app_running = was_running
+    ls_online = False
+    deadline = time.monotonic() + max(0.0, float(wait_ready_sec or 0.0))
+    if not was_running and wait_ready_sec > 0:
+        while time.monotonic() < deadline:
+            time.sleep(0.35)
+            if not app_running:
+                app_running = is_desktop_app_running(timeout=1.0)
+            if app_running:
+                ls_online = bool(probe_desktop_ls_health(timeout=0.25, check_app_process=False).get("online"))
+                break
+    else:
+        app_running = is_desktop_app_running(timeout=1.0) or was_running
+        ls_online = bool(probe_desktop_ls_health(timeout=0.25, check_app_process=False).get("online"))
+
+    proj_suffix = f"（已打开工作区 `{os.path.basename(valid_proj) or valid_proj}`）" if valid_proj else ""
+    if was_running:
+        msg = f"Antigravity 桌面端已在运行中，已前置唤醒窗口{proj_suffix}。"
+    elif ls_online:
+        msg = f"已启动 Antigravity 桌面端并连接就绪{proj_suffix}。"
+    elif app_running:
+        msg = f"已启动 Antigravity 桌面端{proj_suffix}（后台服务初始化中，稍后点击刷新即可同步）。"
+    else:
+        msg = f"已下发 Antigravity 桌面端启动指令{proj_suffix}，正在拉起应用窗口。"
+
+    log.info(f"[DesktopBridge] launch_desktop_app: was_running={was_running}, app_running={app_running}, ls_online={ls_online}, target={app_path or 'Antigravity'}")
+    return {
+        "ok": True,
+        "already_running": was_running,
+        "started": not was_running,
+        "app_running": app_running,
+        "ls_online": ls_online,
+        "app_path": app_path or "Antigravity",
+        "project_dir": valid_proj,
+        "message": msg,
+        "reason": "",
+    }
 
 
 def find_agentapi_bin() -> Optional[str]:

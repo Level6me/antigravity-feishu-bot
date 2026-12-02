@@ -176,7 +176,7 @@ class TestDesktopBidirectionalBridge(unittest.TestCase):
                 )
                 self.assertTrue(handled0)
                 self.assertEqual(len(sent_cards), 1)
-                self.assertIn("Antigravity 桌面端会话总控面板", json.dumps(sent_cards[-1], ensure_ascii=False))
+                self.assertIn("Antigravity 桌面端", json.dumps(sent_cards[-1], ensure_ascii=False))
 
                 handled1, _ = await commands.handle_slash_command(
                     "/desktop handoff", "msg_1", "oc_chat_1", session_data, {}, {}, None

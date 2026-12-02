@@ -1895,6 +1895,7 @@ async def handle_slash_command(user_text, message_id, chat_id, session_data, run
             continue_desktop_conversation,
             get_desktop_agent_tree,
             handoff_to_desktop,
+            launch_desktop_app,
             list_desktop_conversations,
             list_desktop_native_schedules,
             probe_desktop_ls_health,
@@ -1909,6 +1910,27 @@ async def handle_slash_command(user_text, message_id, chat_id, session_data, run
         sub_tail = sub_parts[1].strip() if len(sub_parts) > 1 else ""
         link = session_data.get("desktop_handoff") if isinstance(session_data.get("desktop_handoff"), dict) else {}
 
+        if sub_head in ("start", "launch", "open", "up"):
+            target_proj = ""
+            if sub_tail.lower() in ("project", "proj", "ws"):
+                cur_p = str(session_data.get("project") or "").strip()
+                if cur_p and cur_p not in ("默认", "Default") and os.path.isdir(cur_p):
+                    target_proj = cur_p
+            elif sub_tail:
+                exp_p = os.path.abspath(os.path.expanduser(sub_tail))
+                if os.path.isdir(exp_p):
+                    target_proj = exp_p
+            res_l = await asyncio.get_running_loop().run_in_executor(
+                None, lambda: launch_desktop_app(project_path=target_proj, wait_ready_sec=3.0)
+            )
+            if res_l.get("ok"):
+                icon = "🪟" if res_l.get("already_running") else "🚀"
+                msg = f"{icon} **{res_l.get('message') or '已启动 Antigravity 桌面端'}**"
+            else:
+                msg = f"❌ **启动桌面端 Antigravity 失败**：{res_l.get('reason') or '未知错误'}"
+            await asyncio.get_running_loop().run_in_executor(None, lambda: send_reply_sdk(message_id, msg))
+            return True, user_text
+
         if sub == "status":
             conv_id = link.get("desktop_conv_id") or "未绑定"
             proj_dir = link.get("project_dir") or session_data.get("project") or "默认"
@@ -1917,11 +1939,16 @@ async def handle_slash_command(user_text, message_id, chat_id, session_data, run
             transport = link.get("transport") or "未触发"
             ls_info = probe_desktop_ls_health(timeout=0.3)
             ls_addr = ls_info.get("ls_address") or ""
-            ls_status = (
-                f"🟢 在线 (`{ls_addr}`)"
-                if ls_info.get("online")
-                else (f"🔴 离线/端口已变更 (`{ls_addr}`)" if ls_addr else "⚪ 未检测到活跃桌面端 LS")
-            )
+            app_running = bool(ls_info.get("app_running", ls_info.get("online")))
+            if ls_info.get("online"):
+                ls_status = f"🟢 在线 (`{ls_addr}`)"
+            elif app_running:
+                ls_status = "🟡 桌面端已启动（等待 LS 就绪）"
+            else:
+                ls_status = (
+                    f"🔴 未启动 (`{ls_addr}`)" if ls_addr else "⚪ 未启动"
+                )
+            start_hint = "\n\n💡 桌面端尚未启动，可发送 `/desktop start`（或 `/launch`）一键启动。" if (not ls_info.get("online") and not app_running) else ""
             msg = (
                 "🖥️ **Antigravity 桌面端联动状态**\n\n"
                 f"• Desktop LS 状态：{ls_status}\n"
@@ -1930,6 +1957,7 @@ async def handle_slash_command(user_text, message_id, chat_id, session_data, run
                 f"• 上次接力通道：`{transport}`\n"
                 f"• 自动拉取桌面端进展：{'✅ ' + auto_flag if session_data.get('desktop_auto_pull') else '⏸️ ' + auto_flag}\n"
                 f"• 桌面端完成自动推飞书：{'✅ ' + notify_flag if session_data.get('desktop_notify') else '⏸️ ' + notify_flag}"
+                f"{start_hint}"
             )
             await asyncio.get_running_loop().run_in_executor(None, lambda: send_reply_sdk(message_id, msg))
             return True, user_text
@@ -2160,6 +2188,46 @@ async def handle_slash_command(user_text, message_id, chat_id, session_data, run
             f"• 最新进展摘要：{preview}\n\n"
             "✅ 已自动注入下一轮上下文，现在可直接继续发送指令。"
         )
+        await asyncio.get_running_loop().run_in_executor(None, lambda: send_reply_sdk(message_id, msg))
+        return True, user_text
+
+    elif first_word.lower() in ("/launch", "/startdesktop"):
+        if not config.is_desktop_flavor():
+            await asyncio.get_running_loop().run_in_executor(
+                None,
+                lambda: send_reply_sdk(
+                    message_id,
+                    f"ℹ️ `{first_word}` 为 **Antigravity 桌面端专属指令**，当前机器人运行于 CLI 模式，暂未启用。",
+                ),
+            )
+            return True, user_text
+        if not (is_admin(chat_id) or has_scope(chat_id, SCOPE_PROJECT)):
+            await asyncio.get_running_loop().run_in_executor(
+                None, lambda: send_reply_sdk(message_id, "🔒 权限不足：当前会话无桌面端操作权限 (`SCOPE_PROJECT`)。")
+            )
+            return True, user_text
+
+        from utils.desktop_bridge import launch_desktop_app
+
+        raw_arg = user_text[len(first_word):].strip()
+        target_proj = ""
+        if raw_arg.lower() in ("project", "proj", "ws"):
+            cur_p = str(session_data.get("project") or "").strip()
+            if cur_p and cur_p not in ("默认", "Default") and os.path.isdir(cur_p):
+                target_proj = cur_p
+        elif raw_arg:
+            exp_p = os.path.abspath(os.path.expanduser(raw_arg))
+            if os.path.isdir(exp_p):
+                target_proj = exp_p
+
+        res_l = await asyncio.get_running_loop().run_in_executor(
+            None, lambda: launch_desktop_app(project_path=target_proj, wait_ready_sec=3.0)
+        )
+        if res_l.get("ok"):
+            icon = "🪟" if res_l.get("already_running") else "🚀"
+            msg = f"{icon} **{res_l.get('message') or '已启动 Antigravity 桌面端'}**"
+        else:
+            msg = f"❌ **启动桌面端 Antigravity 失败**：{res_l.get('reason') or '未知错误'}"
         await asyncio.get_running_loop().run_in_executor(None, lambda: send_reply_sdk(message_id, msg))
         return True, user_text
 

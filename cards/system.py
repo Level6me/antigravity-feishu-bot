@@ -231,7 +231,7 @@ _HELP_STATIC_COMMANDS = {
     "/schedule", "/quota", "/status", "/steer", "/plugin", "/plugins",
     "/pluginreload", "/mcp", "/agyplugin", "/skills", "/skill", "/stop", "/s1", "/sys1", "/system1",
     "/ping", "/update", "/help", "/user", "/auth", "/transport", "/perm", "/perms",
-    "/desktop", "/pull", "/pull-desktop",
+    "/desktop", "/launch", "/startdesktop", "/pull", "/pull-desktop",
     "/screen", "/clip", "/focus", "/awake", "/macnotify", "/machealth",
 }
 
@@ -325,7 +325,8 @@ def build_help_card(is_admin_user: bool = False, plugins=None, active_tab: str =
 
     if tab in ("all", "eco"):
         desktop_eco_lines = (
-            "• `/desktop [handoff|list|search|bind|send|tree|cron|status|任务]` : 打开 Antigravity 桌面端交互总控面板（带参数或 `handoff` 直接接力新会话）\n"
+            "• `/desktop [start|handoff|list|search|bind|send|tree|cron|status|任务]` : 打开 Antigravity 桌面端交互总控面板（`start` 一键启动桌面端）\n"
+            "• `/launch` : 未启动时一键启动桌面端 Antigravity\n"
             "• `/pull`（或 `/pull-desktop`）: 从关联的桌面端会话拉回最新对话与进展到飞书\n"
             if desktop_mode
             else ""
@@ -404,20 +405,24 @@ def build_help_card(is_admin_user: bool = False, plugins=None, active_tab: str =
             ),
         })
 
-    elements.extend([
-        {"tag": "hr"},
-        {
-            "tag": "markdown",
-            "content": "🎯 **快捷交互控制** (点击一键调起)："
-        },
-        {
-            "tag": "action",
-            "layout": "flow",
-            "actions": [
+    quick_actions = []
+    if desktop_mode:
+        try:
+            from utils.desktop_bridge import is_desktop_app_running
+            if not is_desktop_app_running():
+                quick_actions.append({
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": "🚀 启动 Antigravity"},
+                    "type": "primary",
+                    "value": {"action": "launch_desktop_app", "source": "help", "tab": tab},
+                })
+        except Exception:
+            pass
+    quick_actions.extend([
                 {
                     "tag": "button",
                     "text": {"tag": "plain_text", "content": "📁 项目管理"},
-                    "type": "primary",
+                    "type": "default" if quick_actions else "primary",
                     "value": {"action": "user_choice", "choice": "/project", "label": "项目管理"}
                 },
                 {
@@ -478,7 +483,18 @@ def build_help_card(is_admin_user: bool = False, plugins=None, active_tab: str =
                     },
                     "value": {"action": "user_choice", "choice": "/clear", "label": "清空上下文"}
                 }
-            ]
+    ])
+
+    elements.extend([
+        {"tag": "hr"},
+        {
+            "tag": "markdown",
+            "content": "🎯 **快捷交互控制** (点击一键调起)："
+        },
+        {
+            "tag": "action",
+            "layout": "flow",
+            "actions": quick_actions
         },
     ])
 
@@ -520,15 +536,22 @@ def build_status_card(cpu, mem_mb, uptime_str, status, restarts, err_logs="", gi
     load_line = f"\n- **系统平均负载 (1/5/15m)**：`{load_avg}`" if load_avg else ""
 
     desktop_block = ""
+    show_launch_desktop_btn = False
     if bot_stats.get("bot_flavor") == "desktop":
         d_ls = bot_stats.get("desktop_ls") if isinstance(bot_stats.get("desktop_ls"), dict) else {}
         ls_addr = d_ls.get("ls_address") or ""
-        if d_ls.get("online"):
+        ls_online = bool(d_ls.get("online"))
+        app_running = bool(d_ls.get("app_running", ls_online))
+        if ls_online:
             ls_line = "🟢 在线"
+        elif app_running:
+            ls_line = "🟡 已启动（连接中）"
         elif ls_addr:
-            ls_line = "🔴 离线"
+            ls_line = "🔴 未启动"
+            show_launch_desktop_btn = True
         else:
-            ls_line = "⚪ 未连接"
+            ls_line = "⚪ 未启动"
+            show_launch_desktop_btn = True
         desktop_block = f"\n**桌面端连接**：{ls_line}"
 
     elements = [
@@ -566,37 +589,47 @@ def build_status_card(cpu, mem_mb, uptime_str, status, restarts, err_logs="", gi
                 expanded=False,
             )
         )
+    status_actions = []
+    if show_launch_desktop_btn:
+        status_actions.append({
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": "🚀 启动 Antigravity"},
+            "type": "primary",
+            "value": {"action": "launch_desktop_app", "source": "status"},
+        })
+    status_actions.extend([
+        {
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": "🔄 秒级刷新"},
+            "type": "default" if show_launch_desktop_btn else "primary",
+            "value": {"action": "refresh_status", "fetch_remote": False}
+        },
+        {
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": "🔍 检查远端更新"},
+            "type": "default",
+            "value": {"action": "refresh_status", "fetch_remote": True}
+        },
+        {
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": "🔐 权限体检"},
+            "type": "default",
+            "value": {"action": "user_choice", "choice": "/perm", "label": "权限体检"}
+        },
+        {
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": "📊 查看配额"},
+            "type": "default",
+            "value": {"action": "user_choice", "choice": "/quota", "label": "查看配额"}
+        }
+    ])
+
     elements.extend([
         {"tag": "hr"},
         {
             "tag": "action",
             "layout": "flow",
-            "actions": [
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "🔄 秒级刷新"},
-                    "type": "primary",
-                    "value": {"action": "refresh_status", "fetch_remote": False}
-                },
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "🔍 检查远端更新"},
-                    "type": "default",
-                    "value": {"action": "refresh_status", "fetch_remote": True}
-                },
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "🔐 权限体检"},
-                    "type": "default",
-                    "value": {"action": "user_choice", "choice": "/perm", "label": "权限体检"}
-                },
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "📊 查看配额"},
-                    "type": "default",
-                    "value": {"action": "user_choice", "choice": "/quota", "label": "查看配额"}
-                }
-            ]
+            "actions": status_actions
         },
         create_footer(),
     ])

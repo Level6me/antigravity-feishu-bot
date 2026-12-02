@@ -1510,6 +1510,68 @@ def _do_p2_card_action_trigger_impl(data: P2CardActionTrigger) -> P2CardActionTr
         ok, msg = open_project_in_desktop_app(target_path)
         return P2CardActionTriggerResponse({"toast": {"type": "success" if ok else "error", "content": msg}})
 
+    elif action_value.get("action") == "launch_desktop_app":
+        import config as _cfg
+        if not _cfg.is_desktop_flavor():
+            return P2CardActionTriggerResponse({"toast": {"type": "info", "content": "ℹ️ 该操作仅在 Antigravity 桌面端模式下可用"}})
+        if not (is_admin(chat_id) or has_scope(chat_id, SCOPE_PROJECT)):
+            return P2CardActionTriggerResponse({"toast": {"type": "error", "content": "🔒 权限不足：需要桌面端工作区权限"}})
+
+        source = str(action_value.get("source") or "").strip().lower()
+        target_path = str(action_value.get("path") or "").strip()
+        help_tab = str(action_value.get("tab") or "all").strip()
+
+        async def _do_launch_desktop():
+            from utils.desktop_bridge import launch_desktop_app
+            res = await asyncio.to_thread(launch_desktop_app, target_path, wait_ready_sec=2.5)
+            toast_ok = bool(res.get("ok"))
+            toast_msg = (res.get("message") if toast_ok else res.get("reason")) or ("已启动 Antigravity 桌面端" if toast_ok else "启动失败")
+            toast_lvl = "success" if toast_ok else "error"
+
+            if source == "status":
+                from commands import get_system_status_card_data
+                cpu, mem_mb, uptime_str, status, restarts, err_logs, git_status, bot_stats = await asyncio.to_thread(
+                    get_system_status_card_data, False
+                )
+                card = CardBuilder.build_status_card(cpu, mem_mb, uptime_str, status, restarts, err_logs, git_status, bot_stats)
+                return card, toast_lvl, toast_msg
+
+            if source == "machealth":
+                from plugins.macos_desktop_tools.plugin import build_mac_health_card, collect_mac_health_snapshot
+                snap = await asyncio.to_thread(collect_mac_health_snapshot)
+                awake_active = False
+                try:
+                    from plugin_manager import plugin_manager
+                    plug = plugin_manager.plugins.get("macos_desktop_tools")
+                    if plug and hasattr(plug, "_is_awake_running"):
+                        awake_active = bool(plug._is_awake_running())
+                except Exception:
+                    pass
+                card = build_mac_health_card(snap, awake_active=awake_active)
+                return card, toast_lvl, toast_msg
+
+            if source == "quota":
+                from utils.quota import fetch_quota
+                from cards.stats_cards import get_antigravity_account
+                await asyncio.to_thread(get_antigravity_account, True)
+                quota_data = await asyncio.to_thread(fetch_quota, True)
+                card = CardBuilder.build_quota_card(quota_data)
+                return card, toast_lvl, toast_msg
+
+            if source == "help":
+                card = CardBuilder.build_help_card(is_admin_user=is_admin(chat_id), active_tab=help_tab)
+                return card, toast_lvl, toast_msg
+
+            return None, toast_lvl, toast_msg
+
+        return _respond_card_sync_or_patch(
+            _do_launch_desktop,
+            card_message_id,
+            "🚀 正在启动桌面端 Antigravity...",
+            toast_type="info",
+            sync_timeout=1.6,
+        )
+
     elif action_value.get("action") == "remove_project_from_list":
         target_path = action_value.get("path")
         page_num = max(1, _safe_int(action_value.get("page"), 1))

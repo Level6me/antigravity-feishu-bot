@@ -127,11 +127,14 @@ def build_mac_health_card(snap: Dict[str, Any], awake_active: bool = False) -> d
 
     ls_info = snap.get("desktop_ls") if isinstance(snap.get("desktop_ls"), dict) else {}
     ls_addr = ls_info.get("ls_address") or ""
-    ls_text = (
-        f"🟢 在线 (`{ls_addr}`)"
-        if ls_info.get("online")
-        else (f"🔴 离线 (`{ls_addr}`)" if ls_addr else "⚪ 未检测到活跃 LS")
-    )
+    ls_online = bool(ls_info.get("online"))
+    app_running = bool(ls_info.get("app_running", ls_online))
+    if ls_online:
+        ls_text = f"🟢 在线 (`{ls_addr}`)"
+    elif app_running:
+        ls_text = "🟡 桌面端已启动（等待 LS 连接）"
+    else:
+        ls_text = f"🔴 未启动 (`{ls_addr}`)" if ls_addr else "⚪ 未启动"
 
     awake_text = "☕ 已开启防休眠 (`caffeinate`)" if awake_active else "⏸️ 未开启防休眠"
     body = (
@@ -145,6 +148,35 @@ def build_mac_health_card(snap: Dict[str, Any], awake_active: bool = False) -> d
     if snap.get("disk_warning"):
         body += f"\n\n⚠️ **低磁盘空间预警**：已超过 {warn_pct:.0f}% 阈值，建议及时清理构建缓存或旧日志。"
 
+    health_actions = []
+    if not ls_online and not app_running:
+        health_actions.append({
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": "🚀 启动 Antigravity"},
+            "type": "primary",
+            "value": {"action": "launch_desktop_app", "source": "machealth"},
+        })
+    health_actions.extend([
+        {
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": "🔄 刷新健康状态"},
+            "type": "default" if (not ls_online and not app_running) else "primary",
+            "value": {"action": "user_choice", "choice": "/machealth", "label": "刷新健康状态"},
+        },
+        {
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": "📸 远程截屏"},
+            "type": "default",
+            "value": {"action": "user_choice", "choice": "/screen", "label": "远程截屏"},
+        },
+        {
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": "📊 查看配额"},
+            "type": "default",
+            "value": {"action": "user_choice", "choice": "/quota", "label": "查看配额"},
+        },
+    ])
+
     return {
         "config": {"wide_screen_mode": True},
         "header": {
@@ -157,26 +189,7 @@ def build_mac_health_card(snap: Dict[str, Any], awake_active: bool = False) -> d
             {
                 "tag": "action",
                 "layout": "flow",
-                "actions": [
-                    {
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": "🔄 刷新健康状态"},
-                        "type": "primary",
-                        "value": {"action": "user_choice", "choice": "/machealth", "label": "刷新健康状态"},
-                    },
-                    {
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": "📸 远程截屏"},
-                        "type": "default",
-                        "value": {"action": "user_choice", "choice": "/screen", "label": "远程截屏"},
-                    },
-                    {
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": "📊 查看配额"},
-                        "type": "default",
-                        "value": {"action": "user_choice", "choice": "/quota", "label": "查看配额"},
-                    },
-                ],
+                "actions": health_actions,
             },
             create_footer(),
         ],

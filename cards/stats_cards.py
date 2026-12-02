@@ -157,7 +157,14 @@ def build_quota_card(quota_data):
         }
     ]
     
+    desktop_not_running = False
     if not quota_data or "response" not in quota_data or "groups" not in quota_data["response"]:
+        if desktop_mode:
+            try:
+                from utils.desktop_bridge import is_desktop_app_running
+                desktop_not_running = not is_desktop_app_running()
+            except Exception:
+                desktop_not_running = False
         err_hint = (
             "❌ **无法获取桌面端配额数据**\n请确认 macOS 上的 Antigravity 桌面端已启动并完成账号登录，且 Sidecar / 本地语言服务在线后点击「🔄 刷新额度配额」重试。"
             if desktop_mode
@@ -247,21 +254,31 @@ def build_quota_card(quota_data):
                 "value": {"action": "switch_model", "model": rec_model}
             }
 
+    quota_actions = []
+    if desktop_not_running:
+        quota_actions.append({
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": "🚀 启动 Antigravity"},
+            "type": "primary",
+            "value": {"action": "launch_desktop_app", "source": "quota"},
+        })
+    quota_actions.extend([
+        {
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": "🔄 刷新额度配额"},
+            "type": "default" if desktop_not_running else "primary",
+            "value": {"action": "refresh_quota"}
+        },
+        best_model_btn,
+    ])
+
     elements.append({
         "tag": "hr"
     })
     elements.append({
         "tag": "action",
         "layout": "flow",
-        "actions": [
-            {
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": "🔄 刷新额度配额"},
-                "type": "primary",
-                "value": {"action": "refresh_quota"}
-            },
-            best_model_btn,
-        ]
+        "actions": quota_actions
     })
     
     elements.append(create_footer())

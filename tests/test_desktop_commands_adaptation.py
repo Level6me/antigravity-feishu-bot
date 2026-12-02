@@ -395,7 +395,7 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
             self.assertEqual(len(cards_sent), 1)
             list_card_str = json.dumps(cards_sent[0], ensure_ascii=False)
             self.assertTrue(cards_sent[0]["config"].get("update_multi"))
-            self.assertIn("Antigravity 桌面端会话总控面板", list_card_str)
+            self.assertIn("Antigravity 桌面端", list_card_str)
             self.assertIn("OpenWrt 排查", list_card_str)
             self.assertIn("desktop_bind", list_card_str)
             self.assertIn("desktop_pull", list_card_str)
@@ -653,7 +653,8 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
         p_str = json.dumps(p_card, ensure_ascii=False)
         self.assertIn("桌面项目会话", p_str)
         self.assertNotIn("其他项目会话", p_str)
-        self.assertIn("📁 MacDeskApp (1)", p_str)
+        self.assertIn("当前项目(1)", p_str)
+        self.assertIn("MacDeskApp", p_str)
 
     def test_desktop_empty_registry_candidate_discovery_and_import_view(self) -> None:
         import sqlite3
@@ -767,6 +768,134 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
         # CLI mode: discover_desktop_candidate_projects returns []
         with patch.dict(os.environ, {"FEISHU_BOT_FLAVOR": "cli", "HOME": fake_home}, clear=True):
             self.assertEqual(desktop_bridge.discover_desktop_candidate_projects(workspace_root=gh_dir), [])
+
+    def test_launch_desktop_app_commands_and_card_buttons(self) -> None:
+        from types import SimpleNamespace
+        from cards import CardBuilder
+        from cards.desktop import build_desktop_panel_card
+        from plugins.macos_desktop_tools.plugin import build_mac_health_card
+        from utils import desktop_bridge
+        import commands
+
+        # 1. CLI flavor strictly blocks launch_desktop_app
+        with patch.dict(os.environ, {"FEISHU_BOT_FLAVOR": "cli"}, clear=True):
+            res_cli = desktop_bridge.launch_desktop_app()
+            self.assertFalse(res_cli["ok"])
+            self.assertIn("仅在 Antigravity 桌面端模式下支持", res_cli["reason"])
+
+        # 2. macOS process detection (distinguishes main app vs unrelated/helper processes)
+        ps_stopped = SimpleNamespace(
+            returncode=0,
+            stdout="/usr/bin/python3 python3 main.py antigravity-feishu-bot\n"
+                   "/Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper.app/Contents/MacOS/Antigravity Helper\n",
+        )
+        ps_running = SimpleNamespace(
+            returncode=0,
+            stdout="/Applications/Antigravity.app/Contents/MacOS/Antigravity /Applications/Antigravity.app/Contents/MacOS/Antigravity\n",
+        )
+        with patch.object(desktop_bridge.sys, "platform", "darwin"), \
+             patch.object(desktop_bridge.subprocess, "run", return_value=ps_stopped):
+            self.assertFalse(desktop_bridge.is_desktop_app_running())
+        with patch.object(desktop_bridge.sys, "platform", "darwin"), \
+             patch.object(desktop_bridge.subprocess, "run", return_value=ps_running):
+            self.assertTrue(desktop_bridge.is_desktop_app_running())
+
+        # 3. macOS cold launch via `open -a`
+        launch_cmds = []
+
+        def fake_subproc_run(cmd, **kwargs):
+            launch_cmds.append(cmd)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with patch.dict(os.environ, self._desktop_env(), clear=True), \
+             patch.object(desktop_bridge.sys, "platform", "darwin"), \
+             patch.object(desktop_bridge, "find_desktop_app_path", return_value="/Applications/Antigravity.app"), \
+             patch.object(desktop_bridge, "is_desktop_app_running", side_effect=[False, True]), \
+             patch.object(desktop_bridge, "probe_desktop_ls_health", return_value={"online": False}), \
+             patch.object(desktop_bridge.subprocess, "run", side_effect=fake_subproc_run):
+            res_start = desktop_bridge.launch_desktop_app(wait_ready_sec=0.5)
+            self.assertTrue(res_start["ok"])
+            self.assertTrue(res_start["started"])
+            self.assertFalse(res_start["already_running"])
+            self.assertEqual(launch_cmds, [["open", "-a", "/Applications/Antigravity.app"]])
+
+        # 4. Card buttons appear ONLY when desktop app is not running (hidden when running)
+        with patch.dict(os.environ, self._desktop_env(), clear=True):
+            c_desk_off = json.dumps(
+                build_desktop_panel_card([], ls_health={"online": False, "app_running": False}),
+                ensure_ascii=False,
+            )
+            c_desk_on = json.dumps(
+                build_desktop_panel_card([], ls_health={"online": True, "app_running": True, "ls_address": "127.0.0.1:42000"}),
+                ensure_ascii=False,
+            )
+            self.assertIn("desktop_launch_app", c_desk_off)
+            self.assertIn("启动 Antigravity", c_desk_off)
+            self.assertIn("collapsible_panel", c_desk_off)
+            self.assertIn("联动开关", c_desk_off)
+            self.assertNotIn("desktop_launch_app", c_desk_on)
+
+            c_status_off = json.dumps(
+                CardBuilder.build_status_card(
+                    1.0, 128.0, "10m", "online", 0, "", "",
+                    {"bot_flavor": "desktop", "desktop_ls": {"online": False, "app_running": False}},
+                ),
+                ensure_ascii=False,
+            )
+            c_status_on = json.dumps(
+                CardBuilder.build_status_card(
+                    1.0, 128.0, "10m", "online", 0, "", "",
+                    {"bot_flavor": "desktop", "desktop_ls": {"online": True, "app_running": True}},
+                ),
+                ensure_ascii=False,
+            )
+            self.assertIn("launch_desktop_app", c_status_off)
+            self.assertNotIn("launch_desktop_app", c_status_on)
+
+            with patch.object(desktop_bridge, "is_desktop_app_running", return_value=False):
+                c_help_off = json.dumps(CardBuilder.build_help_card(is_admin_user=True), ensure_ascii=False)
+                c_quota_off = json.dumps(CardBuilder.build_quota_card(None), ensure_ascii=False)
+            with patch.object(desktop_bridge, "is_desktop_app_running", return_value=True):
+                c_help_on = json.dumps(CardBuilder.build_help_card(is_admin_user=True), ensure_ascii=False)
+                c_quota_on = json.dumps(CardBuilder.build_quota_card(None), ensure_ascii=False)
+            self.assertIn("launch_desktop_app", c_help_off)
+            self.assertNotIn("launch_desktop_app", c_help_on)
+            self.assertIn("launch_desktop_app", c_quota_off)
+            self.assertNotIn("launch_desktop_app", c_quota_on)
+
+            c_mac_off = json.dumps(
+                build_mac_health_card({"desktop_ls": {"online": False, "app_running": False}}),
+                ensure_ascii=False,
+            )
+            c_mac_on = json.dumps(
+                build_mac_health_card({"desktop_ls": {"online": True, "app_running": True}}),
+                ensure_ascii=False,
+            )
+            self.assertIn("launch_desktop_app", c_mac_off)
+            self.assertNotIn("launch_desktop_app", c_mac_on)
+
+        # 5. Slash commands `/launch` and `/desktop start`
+        replies = []
+
+        async def _run_cmds():
+            sdata = {"project": self.proj_dir}
+            with patch.dict(os.environ, self._desktop_env(), clear=True), \
+                 patch.object(commands, "is_admin", return_value=True), \
+                 patch.object(commands, "send_reply_sdk", side_effect=lambda mid, txt: replies.append(txt)), \
+                 patch.object(
+                     desktop_bridge,
+                     "launch_desktop_app",
+                     return_value={"ok": True, "already_running": False, "message": "已启动 Antigravity 桌面端"},
+                 ) as m_launch:
+                handled1, _ = await commands.handle_slash_command("/launch", "m1", "oc_test", sdata, {}, {})
+                handled2, _ = await commands.handle_slash_command("/desktop start", "m2", "oc_test", sdata, {}, {})
+                self.assertTrue(handled1)
+                self.assertTrue(handled2)
+                self.assertEqual(m_launch.call_count, 2)
+
+        asyncio.run(_run_cmds())
+        self.assertEqual(len(replies), 2)
+        self.assertTrue(all("已启动 Antigravity 桌面端" in r for r in replies))
 
 
 if __name__ == "__main__":
