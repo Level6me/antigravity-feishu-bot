@@ -1396,10 +1396,17 @@ def _do_p2_card_action_trigger_impl(data: P2CardActionTrigger) -> P2CardActionTr
             return P2CardActionTriggerResponse({"toast": {"type": "info", "content": "正在后台克隆 Git 仓库并切换工作区..."}})
 
         async def _do_local_create_proj():
-            from config import WORKSPACE_ROOT
+            from config import WORKSPACE_ROOT, is_desktop_flavor
             session_data = await get_session_async(chat_id)
             ws_root = session_data.get("workspace_root")
-            parent_p = os.path.abspath(os.path.expanduser(ws_root if ws_root and os.path.isdir(ws_root) else WORKSPACE_ROOT))
+            if is_desktop_flavor():
+                try:
+                    from utils.desktop_bridge import resolve_default_desktop_workspace_root
+                    parent_p = resolve_default_desktop_workspace_root(ws_root)
+                except Exception:
+                    parent_p = os.path.abspath(os.path.expanduser(ws_root if ws_root and os.path.isdir(ws_root) else WORKSPACE_ROOT))
+            else:
+                parent_p = os.path.abspath(os.path.expanduser(ws_root if ws_root and os.path.isdir(ws_root) else WORKSPACE_ROOT))
             expanded = os.path.abspath(os.path.expanduser(raw_target))
             forbidden_sys = ("/etc", "/root", "/proc", "/sys", "/boot", "/dev", "/var/log")
             if not is_admin(chat_id) and any(expanded == d or expanded.startswith(d + "/") for d in forbidden_sys):
@@ -1535,6 +1542,7 @@ def _do_p2_card_action_trigger_impl(data: P2CardActionTrigger) -> P2CardActionTr
     elif action_value.get("action") == "browse_recent_page":
         target_path = action_value.get("current_path")
         target_page = max(1, _safe_int(action_value.get("page"), 1))
+        target_form = str(action_value.get("form") or "")
 
         async def _do_browse_recent_page():
             session_data = await get_session_async(chat_id)
@@ -1544,6 +1552,7 @@ def _do_p2_card_action_trigger_impl(data: P2CardActionTrigger) -> P2CardActionTr
                 target_page,
                 workspace_root=session_data.get("workspace_root"),
                 ignored_projects=session_data.get("ignored_projects", []),
+                active_form=target_form,
             )
 
         return _respond_card_sync_or_patch(_do_browse_recent_page, card_message_id, f"第 {target_page} 页")

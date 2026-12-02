@@ -45,9 +45,10 @@ def build_dir_browser_card(
         import config as _cfg
         desktop_mode = _cfg.is_desktop_flavor()
         if desktop_mode:
-            from utils.desktop_bridge import list_desktop_projects
+            from utils.desktop_bridge import list_desktop_projects, resolve_default_desktop_workspace_root
             desktop_projects = list_desktop_projects()
             desktop_real_paths = {dp["real_path"] for dp in desktop_projects if dp.get("real_path")}
+            proj_root = resolve_default_desktop_workspace_root(workspace_root)
     except Exception:
         desktop_mode = False
 
@@ -90,6 +91,16 @@ def build_dir_browser_card(
     ]
 
     if desktop_mode:
+        top_actions.append({
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": "🔼 返回桌面项目" if active_form == "import" else "📥 导入本地项目"},
+            "type": "primary" if active_form == "import" else "default",
+            "value": {
+                "action": "toggle_project_form",
+                "form": "" if active_form == "import" else "import",
+                "page": 1,
+            },
+        })
         if active_project_path and os.path.isdir(str(active_project_path)):
             top_actions.append({
                 "tag": "button",
@@ -193,13 +204,14 @@ def build_dir_browser_card(
             if dp_real and dp_real not in existing_reals:
                 scanned_map[dp_path] = dp.get("name") or os.path.basename(dp_path) or dp_path
                 existing_reals.add(dp_real)
-        # 若当前活跃工作区是具体项目目录（非默认根目录）且尚未在桌面库中，也保留展示避免迷失
+        # 若当前活跃工作区是具体项目目录（非默认根目录及用户主目录）且尚未在桌面库中，也保留展示避免迷失
         act_str = str(active_project_path or "").strip()
+        home_real = os.path.realpath(os.path.expanduser("~"))
         if (
             act_str
             and act_str not in ("默认", "Default", "/")
             and os.path.isdir(act_str)
-            and os.path.realpath(act_str) != os.path.realpath(proj_root)
+            and os.path.realpath(act_str) not in (os.path.realpath(proj_root), home_real)
             and os.path.realpath(act_str) not in existing_reals
             and not (ignored_projects and act_str in ignored_projects)
         ):
@@ -238,7 +250,121 @@ def build_dir_browser_card(
         key=_proj_sort_key,
     )
 
-    if all_projects:
+    show_desktop_import = bool(desktop_mode and (active_form == "import" or not all_projects))
+
+    if show_desktop_import:
+        candidates = []
+        try:
+            from utils.desktop_bridge import discover_desktop_candidate_projects
+            exclude_reals = set(desktop_real_paths)
+            for _, fp in all_projects:
+                if fp and os.path.exists(fp):
+                    exclude_reals.add(os.path.realpath(fp))
+            for ig in (ignored_projects or []):
+                if ig and os.path.exists(ig):
+                    exclude_reals.add(os.path.realpath(ig))
+            candidates = discover_desktop_candidate_projects(
+                exclude_real_paths=exclude_reals,
+                workspace_root=proj_root,
+                limit=48,
+            )
+        except Exception as e:
+            log.debug(f"Failed to discover desktop candidate projects: {e}")
+
+        if candidates:
+            items_per_page = 6
+            total_items = len(candidates)
+            total_pages = max(1, (total_items + items_per_page - 1) // items_per_page)
+            page = max(1, min(int(recent_page or 1), total_pages))
+
+            if not all_projects and active_form != "import":
+                title_md = (
+                    "📭 *当前 Antigravity 桌面端尚未添加任何项目；以下已自动发现你的桌面历史工作区与本地代码仓库，点击「➕ 导入并切换」即可一键同步至桌面端：*\n\n"
+                    f"📥 **可一键导入的本地项目** (第 {page}/{total_pages} 页 · 共 {total_items} 个)："
+                )
+            else:
+                title_md = (
+                    f"📥 **发现可一键导入至 Antigravity 桌面端的本地项目** (第 {page}/{total_pages} 页 · 共 {total_items} 个)："
+                )
+            elements.append({"tag": "markdown", "content": title_md})
+
+            start_idx = (page - 1) * items_per_page
+            for cand in candidates[start_idx:start_idx + items_per_page]:
+                c_path = cand["path"]
+                c_name = cand["name"]
+                c_src = cand.get("source") or "local_repo"
+                src_icon = "🕘" if c_src == "desktop_history" else "📦"
+                src_label = " · 桌面会话" if c_src == "desktop_history" else ""
+                p_branch = _quick_git_branch(c_path)
+                br_tag = f" `({p_branch})`" if p_branch else ""
+                elements.append({
+                    "tag": "column_set",
+                    "flex_mode": "none",
+                    "columns": [
+                        {
+                            "tag": "column",
+                            "width": "weighted",
+                            "weight": 1,
+                            "elements": [
+                                {
+                                    "tag": "markdown",
+                                    "content": f"{src_icon} **{c_name}**{br_tag}{src_label}\n*`{c_path}`*",
+                                }
+                            ],
+                        },
+                        {
+                            "tag": "column",
+                            "width": "auto",
+                            "vertical_align": "center",
+                            "elements": [
+                                {
+                                    "tag": "button",
+                                    "size": "small",
+                                    "text": {"tag": "plain_text", "content": "➕ 导入并切换"},
+                                    "type": "primary",
+                                    "value": {"action": "select_project", "path": c_path, "page": 1},
+                                }
+                            ],
+                        },
+                    ],
+                })
+
+            page_actions = []
+            form_tag = "import" if active_form == "import" else ""
+            if page > 1:
+                page_actions.append({
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": "◀️ 上一页"},
+                    "type": "default",
+                    "value": {
+                        "action": "browse_recent_page",
+                        "page": page - 1,
+                        "current_path": active_project_path,
+                        "form": form_tag,
+                    },
+                })
+            if page < total_pages:
+                page_actions.append({
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": "下一页 ▶️"},
+                    "type": "default",
+                    "value": {
+                        "action": "browse_recent_page",
+                        "page": page + 1,
+                        "current_path": active_project_path,
+                        "form": form_tag,
+                    },
+                })
+            if page_actions:
+                elements.append({"tag": "action", "actions": page_actions})
+        else:
+            empty_tip = (
+                "✅ *常用代码目录与桌面历史工作区中的本地项目均已导入，或暂未发现新项目；可点击上方「➕ 新建 / 克隆项目」手动输入目录路径。*"
+                if active_form == "import"
+                else "📭 *当前 Antigravity 桌面端尚未添加任何项目，请点击上方「➕ 新建 / 克隆项目」输入项目名、Git 仓库地址或已有本地目录即可添加并同步至桌面端！*"
+            )
+            elements.append({"tag": "markdown", "content": empty_tip})
+    elif all_projects:
         items_per_page = 6
         total_items = len(all_projects)
         total_pages = max(1, (total_items + items_per_page - 1) // items_per_page)

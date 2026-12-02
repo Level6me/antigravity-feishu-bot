@@ -643,6 +643,99 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
         self.assertNotIn("其他项目会话", p_str)
         self.assertIn("📁 MacDeskApp (1)", p_str)
 
+    def test_desktop_empty_registry_candidate_discovery_and_import_view(self) -> None:
+        import sqlite3
+        import config
+        from card_builder import CardBuilder
+        from utils import desktop_bridge
+
+        fake_home = os.path.join(self.tmp.name, "fake_home")
+        gh_dir = os.path.join(fake_home, "github")
+        repo_a = os.path.join(gh_dir, "my_git_app")
+        hist_proj = os.path.join(fake_home, "antigravity-feishu-bot")
+        downloads_dir = os.path.join(fake_home, "Downloads")
+        random_empty = os.path.join(gh_dir, "not_a_project_dir")
+        os.makedirs(os.path.join(repo_a, ".git"), exist_ok=True)
+        os.makedirs(hist_proj, exist_ok=True)
+        os.makedirs(downloads_dir, exist_ok=True)
+        os.makedirs(random_empty, exist_ok=True)
+
+        # Seed Antigravity Desktop conversation_summaries.db with hist_proj + noise (~ and /var/folders)
+        os.makedirs(self.desktop_home, exist_ok=True)
+        db_path = os.path.join(self.desktop_home, "conversation_summaries.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "CREATE TABLE conversation_summaries ("
+            "conversation_id TEXT PRIMARY KEY, workspace_uris TEXT, last_modified_time TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?)",
+            ("c1", json.dumps([f"file://{hist_proj}"]), "2026-12-02 14:00:00"),
+        )
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?)",
+            ("c2", json.dumps([f"file://{fake_home}"]), "2026-12-02 14:01:00"),
+        )
+        conn.commit()
+        conn.close()
+
+        # Config projects dir only has default-cli-project (no folderUri) -> empty desktop library
+        cfg_projects_dir = os.path.join(self.cfg_dir, "projects")
+        os.makedirs(cfg_projects_dir, exist_ok=True)
+        with open(os.path.join(cfg_projects_dir, "default-cli-project.json"), "w", encoding="utf-8") as f:
+            json.dump({"id": "default-cli-project", "name": "CLI Project", "projectResources": {}}, f)
+
+        env = dict(self._desktop_env())
+        env["HOME"] = fake_home
+
+        with patch.dict(os.environ, env, clear=True), \
+             patch.object(config, "WORKSPACE_ROOT", fake_home), \
+             patch("cards.projects.WORKSPACE_ROOT", fake_home):
+            # Smart default workspace root prefers ~/github over ~
+            self.assertEqual(
+                os.path.realpath(desktop_bridge.resolve_default_desktop_workspace_root(None)),
+                os.path.realpath(gh_dir),
+            )
+
+            # Candidate discovery finds desktop history + git repo, ignores ~/Downloads, ~, and non-project dirs
+            cands = desktop_bridge.discover_desktop_candidate_projects(workspace_root=gh_dir)
+            cand_names = [c["name"] for c in cands]
+            self.assertEqual(cand_names, ["antigravity-feishu-bot", "my_git_app"])
+            self.assertEqual(cands[0]["source"], "desktop_history")
+            self.assertEqual(cands[1]["source"], "local_repo")
+
+            # Empty Desktop library `/project` card auto-surfaces one-click import list
+            card_empty = CardBuilder.build_dir_browser_card(fake_home, [], workspace_root=None)
+            s_empty = json.dumps(card_empty, ensure_ascii=False)
+            self.assertIn("可一键导入的本地项目", s_empty)
+            self.assertIn("➕ 导入并切换", s_empty)
+            self.assertIn("antigravity-feishu-bot", s_empty)
+            self.assertIn("my_git_app", s_empty)
+            self.assertIn(gh_dir, s_empty)
+            self.assertNotIn("Downloads", s_empty)
+            self.assertNotIn("not_a_project_dir", s_empty)
+
+            # Register one project -> main card switches to Desktop registry view & exposes import toggle
+            reg = desktop_bridge.register_project_in_desktop(repo_a)
+            self.assertTrue(reg["ok"])
+            card_reg = CardBuilder.build_dir_browser_card(repo_a, [], workspace_root=None)
+            s_reg = json.dumps(card_reg, ensure_ascii=False)
+            self.assertIn("Antigravity 桌面端项目列表", s_reg)
+            self.assertIn("my_git_app", s_reg)
+            self.assertIn("📥 导入本地项目", s_reg)
+            self.assertNotIn("可一键导入的本地项目", s_reg)
+
+            # Opening `active_form="import"` shows remaining unregistered candidates (excluding my_git_app)
+            card_imp = CardBuilder.build_dir_browser_card(repo_a, [], workspace_root=None, active_form="import")
+            s_imp = json.dumps(card_imp, ensure_ascii=False)
+            self.assertIn("发现可一键导入至 Antigravity 桌面端的本地项目", s_imp)
+            self.assertIn("antigravity-feishu-bot", s_imp)
+            self.assertIn("🔼 返回桌面项目", s_imp)
+
+        # CLI mode: discover_desktop_candidate_projects returns []
+        with patch.dict(os.environ, {"FEISHU_BOT_FLAVOR": "cli", "HOME": fake_home}, clear=True):
+            self.assertEqual(desktop_bridge.discover_desktop_candidate_projects(workspace_root=gh_dir), [])
+
 
 if __name__ == "__main__":
     unittest.main()

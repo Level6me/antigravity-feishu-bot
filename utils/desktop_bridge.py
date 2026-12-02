@@ -268,6 +268,273 @@ def list_desktop_projects() -> List[Dict[str, Any]]:
     return found
 
 
+_COMMON_CODE_ROOT_NAMES = (
+    "github",
+    "GitHub",
+    "Projects",
+    "projects",
+    "workspace",
+    "Workspace",
+    "code",
+    "Code",
+    "dev",
+    "src",
+)
+
+_PROJECT_MARKER_NAMES = (
+    ".git",
+    "package.json",
+    "pyproject.toml",
+    "requirements.txt",
+    "Cargo.toml",
+    "go.mod",
+    "CMakeLists.txt",
+    "Makefile",
+    "pom.xml",
+    "build.gradle",
+    "pubspec.yaml",
+    "platformio.ini",
+    "README.md",
+)
+
+_NOISE_HOME_SUBDIRS = frozenset({
+    "Desktop",
+    "Downloads",
+    "Documents",
+    "Movies",
+    "Music",
+    "Pictures",
+    "Public",
+    "Library",
+    "Applications",
+})
+
+_IGNORED_SCAN_DIR_NAMES = frozenset({
+    "venv",
+    ".venv",
+    "node_modules",
+    "__pycache__",
+    "downloads",
+    "logs",
+    "backups",
+})
+
+
+def _is_noise_workspace_path(path: str) -> bool:
+    if not path or not os.path.isdir(path):
+        return True
+    try:
+        real_p = os.path.realpath(os.path.abspath(os.path.expanduser(path)))
+        home_real = os.path.realpath(os.path.expanduser("~"))
+    except Exception:
+        return True
+    if real_p in ("/", home_real):
+        return True
+    if os.path.dirname(real_p) == home_real and os.path.basename(real_p) in _NOISE_HOME_SUBDIRS:
+        return True
+    in_user_home = real_p.startswith(home_real + "/")
+    blocked_prefixes = (
+        "/var/folders",
+        "/private/var/folders",
+        "/System",
+        "/Applications",
+        "/Library",
+        "/usr",
+        "/etc",
+        "/opt",
+        "/proc",
+        "/sys",
+    )
+    if not in_user_home:
+        blocked_prefixes = ("/tmp", "/private/tmp") + blocked_prefixes
+    for pref in blocked_prefixes:
+        if real_p == pref or real_p.startswith(pref + "/"):
+            return True
+    return False
+
+
+def _looks_like_code_project(path: str) -> bool:
+    if not path or not os.path.isdir(path):
+        return False
+    for marker in _PROJECT_MARKER_NAMES:
+        if os.path.exists(os.path.join(path, marker)):
+            return True
+    try:
+        for entry in os.listdir(path):
+            if entry.endswith((".xcodeproj", ".xcworkspace", ".sln")):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def resolve_default_desktop_workspace_root(workspace_root: Optional[str] = None) -> str:
+    """Resolve a sensible default parent folder for new/cloned projects in Desktop mode.
+
+    - Respects explicit `workspace_root` (from session) or `WORKSPACE_ROOT` env var.
+    - When falling back to `~`, prefers common code directories (e.g. `~/github`, `~/Projects`)
+      if present, avoiding polluting the macOS home directory directly.
+    """
+    if workspace_root and str(workspace_root).strip():
+        cand = os.path.abspath(os.path.expanduser(str(workspace_root).strip()))
+        if os.path.isdir(cand):
+            return cand
+    env_ws = os.getenv("WORKSPACE_ROOT", "").strip()
+    if env_ws:
+        cand = os.path.abspath(os.path.expanduser(env_ws))
+        if os.path.isdir(cand):
+            return cand
+    fallback = os.path.abspath(os.path.expanduser(config.WORKSPACE_ROOT))
+    if config.is_desktop_flavor():
+        home_dir = os.path.abspath(os.path.expanduser("~"))
+        if os.path.realpath(fallback) == os.path.realpath(home_dir):
+            for name in _COMMON_CODE_ROOT_NAMES:
+                cand = os.path.join(home_dir, name)
+                if os.path.isdir(cand):
+                    return cand
+    return fallback
+
+
+def discover_desktop_candidate_projects(
+    exclude_real_paths: Optional[set] = None,
+    workspace_root: Optional[str] = None,
+    limit: int = 48,
+) -> List[Dict[str, Any]]:
+    """Discover unregistered high-signal local projects for one-click import into Antigravity Desktop.
+
+    Strictly active in Desktop flavor (`config.is_desktop_flavor()`); CLI mode always returns `[]`.
+    Sources (in priority order):
+      1. Recent concrete workspaces in `~/.gemini/antigravity/conversation_summaries.db`
+      2. Code repositories inside clean code roots (non-home `workspace_root`, `~/github`, `~/Projects`, etc.)
+         NEVER scans `~` directly, so `Desktop`/`Downloads`/`Documents` are excluded.
+    """
+    if not config.is_desktop_flavor():
+        return []
+
+    import sqlite3
+
+    excluded = set(exclude_real_paths or ())
+    seen_real: set[str] = set(excluded)
+    candidates: List[Dict[str, Any]] = []
+
+    # 1. Recent concrete workspaces from Antigravity Desktop conversation_summaries.db
+    db_path = os.path.join(config.get_antigravity_desktop_home(), "conversation_summaries.db")
+    if os.path.isfile(db_path):
+        conn = None
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.5)
+            cur = conn.execute(
+                "SELECT workspace_uris FROM conversation_summaries "
+                "WHERE workspace_uris IS NOT NULL AND workspace_uris != '' "
+                "ORDER BY last_modified_time DESC LIMIT 60"
+            )
+            for (raw_uris,) in cur.fetchall():
+                if not raw_uris:
+                    continue
+                uri_list: List[str] = []
+                if isinstance(raw_uris, str):
+                    s = raw_uris.strip()
+                    if s.startswith("["):
+                        try:
+                            parsed = json.loads(s)
+                            if isinstance(parsed, list):
+                                uri_list = [str(x) for x in parsed if x]
+                        except Exception:
+                            uri_list = [s]
+                    else:
+                        uri_list = [s]
+                for u in uri_list:
+                    decoded = _decode_file_uri(u)
+                    if not decoded:
+                        continue
+                    abs_p = os.path.abspath(os.path.expanduser(decoded))
+                    if _is_noise_workspace_path(abs_p):
+                        continue
+                    real_p = os.path.realpath(abs_p)
+                    if real_p in seen_real:
+                        continue
+                    seen_real.add(real_p)
+                    candidates.append({
+                        "name": os.path.basename(abs_p) or abs_p,
+                        "path": abs_p,
+                        "real_path": real_p,
+                        "source": "desktop_history",
+                    })
+                    if len(candidates) >= limit:
+                        return candidates
+        except Exception as exc:
+            log.debug(f"[DesktopBridge] Failed to read desktop conversation workspaces: {exc}")
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    # 2. Local code repositories under clean code roots (never scan `~` directly)
+    home_dir = os.path.abspath(os.path.expanduser("~"))
+    home_real = os.path.realpath(home_dir)
+    code_roots: List[str] = []
+    seen_roots: set[str] = set()
+
+    def _add_code_root(r: str) -> None:
+        if not r:
+            return
+        abs_r = os.path.abspath(os.path.expanduser(r))
+        if not os.path.isdir(abs_r):
+            return
+        real_r = os.path.realpath(abs_r)
+        if real_r in ("/", home_real) or real_r in seen_roots:
+            return
+        seen_roots.add(real_r)
+        code_roots.append(abs_r)
+
+    if workspace_root:
+        _add_code_root(str(workspace_root))
+    for sub in _COMMON_CODE_ROOT_NAMES:
+        _add_code_root(os.path.join(home_dir, sub))
+
+    repo_entries: List[Tuple[float, Dict[str, Any]]] = []
+    for root_dir in code_roots:
+        try:
+            names = os.listdir(root_dir)
+        except Exception:
+            continue
+        for entry in names:
+            if entry.startswith(".") or entry in _IGNORED_SCAN_DIR_NAMES:
+                continue
+            full_p = os.path.join(root_dir, entry)
+            if not os.path.isdir(full_p) or _is_noise_workspace_path(full_p):
+                continue
+            if not _looks_like_code_project(full_p):
+                continue
+            real_p = os.path.realpath(full_p)
+            if real_p in seen_real:
+                continue
+            seen_real.add(real_p)
+            try:
+                mtime = os.path.getmtime(full_p)
+            except Exception:
+                mtime = 0.0
+            repo_entries.append((
+                mtime,
+                {
+                    "name": entry,
+                    "path": full_p,
+                    "real_path": real_p,
+                    "source": "local_repo",
+                },
+            ))
+
+    repo_entries.sort(key=lambda item: (-item[0], item[1]["name"].lower()))
+    for _, info in repo_entries:
+        candidates.append(info)
+        if len(candidates) >= limit:
+            break
+
+    return candidates
+
+
 def register_project_in_desktop(project_path: str, name: str = "") -> Dict[str, Any]:
     """Idempotently register a local project directory into Antigravity 2.0 Desktop (`~/.gemini/config/projects/<uuid>.json`).
 
