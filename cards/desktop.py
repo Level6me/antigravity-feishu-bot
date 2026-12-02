@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, List, Optional
 
-from cards.common import create_footer
+from cards.common import create_footer, as_card_v2
 
 _PAGE_SIZE = 5
 
@@ -16,6 +16,7 @@ def _truncate(text: str, limit: int = 90) -> str:
     return s[: limit - 1] + "…"
 
 
+@as_card_v2
 def build_desktop_panel_card(
     conversations: List[Dict[str, Any]],
     *,

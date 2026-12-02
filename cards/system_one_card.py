@@ -1,9 +1,10 @@
 """Card builders: TypeSafe AI (System One Jev) interactive configuration."""
 
 from typing import Optional, Dict, Any
-from cards.common import create_footer
+from cards.common import create_footer, as_card_v2
 
 
+@as_card_v2
 def build_typesafe_config_card(
     api_key: str = "",
     enabled: bool = True,
@@ -248,6 +249,7 @@ def build_typesafe_config_card(
     }
 
 
+@as_card_v2
 def build_typesafe_tier_menu_card(tier: Optional[str] = None) -> dict:
     """Build dedicated secondary menu card for TypeSafe AI tier configuration with compact, modern UI."""
     import config

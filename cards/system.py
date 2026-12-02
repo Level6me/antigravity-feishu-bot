@@ -4,7 +4,7 @@ import os
 import re
 from datetime import datetime
 
-from cards.common import create_footer
+from cards.common import create_footer, sanitize_feishu_markdown, as_card_v2, build_collapsible_panel
 
 def build_no_update_card(current_version):
     return {
@@ -236,6 +236,7 @@ _HELP_STATIC_COMMANDS = {
 }
 
 
+@as_card_v2
 def build_help_card(is_admin_user: bool = False, plugins=None, active_tab: str = "all"):
     if plugins is None:
         try:
@@ -509,6 +510,7 @@ def build_help_card(is_admin_user: bool = False, plugins=None, active_tab: str =
     }
 
 
+@as_card_v2
 def build_status_card(cpu, mem_mb, uptime_str, status, restarts, err_logs="", git_status="未知", bot_stats=None):
     status_emoji = "🟢" if status == "online" else "🔴"
     if not bot_stats:
@@ -557,6 +559,17 @@ def build_status_card(cpu, mem_mb, uptime_str, status, restarts, err_logs="", gi
             "tag": "markdown",
             "content": f"**💻 进程与宿主资源占用**\n- **CPU**：{cpu}% · **常驻内存 (RSS)**：{mem_mb} MB{warm_line}{load_line}"
         },
+    ]
+    if err_logs and str(err_logs).strip():
+        safe_err = sanitize_feishu_markdown(str(err_logs).strip()[-1800:])
+        elements.append(
+            build_collapsible_panel(
+                "🚨 **最近异常日志（点击展开）**",
+                [{"tag": "markdown", "content": f"```\n{safe_err}\n```"}],
+                expanded=False,
+            )
+        )
+    elements.extend([
         {"tag": "hr"},
         {
             "tag": "action",
@@ -589,7 +602,7 @@ def build_status_card(cpu, mem_mb, uptime_str, status, restarts, err_logs="", gi
             ]
         },
         create_footer(),
-    ]
+    ])
 
     return {
         "config": {"wide_screen_mode": True},

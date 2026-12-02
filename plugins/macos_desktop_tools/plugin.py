@@ -20,7 +20,7 @@ import time
 from typing import Any, Dict, Optional, Tuple
 
 import config
-from cards.common import create_footer
+from cards.common import create_footer, as_card_v2
 from logger import log
 from plugin_base import BasePlugin
 from utils.auth import is_admin
@@ -110,6 +110,7 @@ def collect_mac_health_snapshot(*, disk_warn_pct: float = 92.0) -> Dict[str, Any
     }
 
 
+@as_card_v2
 def build_mac_health_card(snap: Dict[str, Any], awake_active: bool = False) -> dict:
     """Build Feishu interactive card summarizing Mac & Desktop health."""
     disk_pct = float(snap.get("disk_pct") or 0.0)

@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, List, Optional
 
-from cards.common import create_footer
+from cards.common import create_footer, as_card_v2
 
 _PAGE_SIZE = 5
 
@@ -25,6 +25,7 @@ def _scope_badge(scope: str) -> str:
     return "🌐 `全局`"
 
 
+@as_card_v2
 def build_skill_panel_card(
     skills: List[Dict[str, Any]],
     *,

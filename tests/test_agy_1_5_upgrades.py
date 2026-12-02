@@ -853,7 +853,7 @@ class TestP2AcpAndCommands(unittest.TestCase):
 
         # Non-admin view: shows core commands + enabled extension plugins, hides admin section & disabled plugins
         user_card = CardBuilder.build_help_card(is_admin_user=False, plugins=sample_plugins)
-        user_md = "\n".join(el.get("content", "") for el in user_card["elements"] if el.get("tag") == "markdown")
+        user_md = "\n".join(el.get("content", "") for el in (user_card.get("body") or user_card)["elements"] if el.get("tag") == "markdown")
         self.assertIn("/plugin", user_md)
         self.assertIn("/agyplugin", user_md)
         self.assertIn("/cron", user_md)
@@ -869,7 +869,7 @@ class TestP2AcpAndCommands(unittest.TestCase):
 
         # Admin view: includes admin-only section
         admin_card = CardBuilder.build_help_card(is_admin_user=True, plugins=[])
-        admin_md = "\n".join(el.get("content", "") for el in admin_card["elements"] if el.get("tag") == "markdown")
+        admin_md = "\n".join(el.get("content", "") for el in (admin_card.get("body") or admin_card)["elements"] if el.get("tag") == "markdown")
         self.assertIn("管理员专属指令", admin_md)
         self.assertIn("/user", admin_md)
         self.assertIn("/auth", admin_md)

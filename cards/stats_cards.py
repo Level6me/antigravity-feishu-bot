@@ -6,7 +6,7 @@ import urllib.request
 import ssl
 from datetime import datetime, timezone, timedelta
 
-from cards.common import create_footer
+from cards.common import create_footer, as_card_v2
 
 # 北京时间 (UTC+8) 时区定义
 BEIJING_TZ = timezone(timedelta(hours=8))
@@ -134,6 +134,7 @@ def get_local_tz_info():
 LOCAL_TZ, LOCAL_TZ_STR = get_local_tz_info()
 
 
+@as_card_v2
 def build_quota_card(quota_data):
     try:
         from config import is_desktop_flavor
@@ -275,6 +276,7 @@ def build_quota_card(quota_data):
     }
 
 
+@as_card_v2
 def build_context_card(stats):
     """
     构建飞书卡片消息：上下文使用率看板 (Context Usage Card)

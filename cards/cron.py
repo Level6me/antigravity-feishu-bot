@@ -3,7 +3,7 @@
 import os
 import time
 from datetime import datetime
-from cards.common import create_footer
+from cards.common import create_footer, as_card_v2
 
 def _format_timestamp(ts):
     if not ts or ts <= 0:
@@ -56,6 +56,7 @@ def _is_completed_delay_task(task: dict) -> bool:
     )
 
 
+@as_card_v2
 def build_cron_panel_card(tasks, active_tab="user", session_data=None, logs=None, page=1, notice=""):
     valid_tasks = [t for t in (tasks or []) if not _is_completed_delay_task(t)]
     user_tasks = [t for t in valid_tasks if t.get('category') in ['user', None, '', 'default']]

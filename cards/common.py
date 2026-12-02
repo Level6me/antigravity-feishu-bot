@@ -87,8 +87,12 @@ def _convert_button_v1_to_v2(btn: dict) -> dict:
         "text": dict(btn.get("text") or {"tag": "plain_text", "content": "选择"}),
         "type": btn.get("type", "default"),
     }
+    if "size" in btn:
+        v2_btn["size"] = btn["size"]
     if "width" in btn:
         v2_btn["width"] = btn["width"]
+    elif btn.get("size") in ("tiny", "small"):
+        v2_btn["width"] = "default"
     else:
         v2_btn["width"] = "fill"
     if "name" in btn:
@@ -267,7 +271,7 @@ def _convert_element_v1_to_v2(el: dict, stream_state: dict) -> list:
         form_copy["elements"] = form_children
         return [form_copy]
 
-    if tag in ("select_static", "input", "img", "collapsible_panel"):
+    if tag in ("select_static", "input", "img", "collapsible_panel", "table"):
         copied = dict(el)
         if "value" in copied:
             copied["value"] = _inject_v2_schema_marker(copied["value"])
@@ -337,6 +341,47 @@ def convert_card_v1_to_v2(
     if card_v1.get("header"):
         result["header"] = dict(card_v1["header"])
     return result
+
+
+def finalize_card_v2(card_v1: dict) -> dict:
+    """Convert an interactive panel Card 1.0 dict into spec-compliant Card JSON 2.0 (non-streaming)."""
+    return convert_card_v1_to_v2(card_v1, stream_element_id="", streaming_mode=False)
+
+
+def as_card_v2(fn):
+    """Decorator that upgrades a Card 1.0 builder's return payload into spec-compliant Card JSON 2.0."""
+    from functools import wraps
+
+    @wraps(fn)
+    def _wrapped(*args, **kwargs):
+        res = fn(*args, **kwargs)
+        if isinstance(res, dict) and res.get("schema") != "2.0":
+            return finalize_card_v2(res)
+        return res
+
+    return _wrapped
+
+
+def build_collapsible_panel(title_md: str, elements: list, expanded: bool = False) -> dict:
+    """Build a Feishu Card JSON 2.0 native `collapsible_panel` block (zero-latency local expand/collapse)."""
+    return {
+        "tag": "collapsible_panel",
+        "expanded": bool(expanded),
+        "padding": "8px 12px 8px 12px",
+        "border": {"color": "grey", "corner_radius": "6px"},
+        "header": {
+            "title": {"tag": "markdown", "content": str(title_md or "展开详情")},
+            "vertical_align": "center",
+            "icon": {
+                "tag": "standard_icon",
+                "token": "down-small-ccm_outlined",
+                "size": "16px 16px",
+            },
+            "icon_position": "right",
+            "icon_expanded_angle": -180,
+        },
+        "elements": list(elements or []),
+    }
 
 
 def ensure_card_update_multi(card: dict) -> dict:

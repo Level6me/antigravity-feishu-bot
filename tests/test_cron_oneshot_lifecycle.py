@@ -195,9 +195,17 @@ class TestCronOneshotLifecycle(unittest.IsolatedAsyncioTestCase):
         })
         tasks = database.get_all_cron_tasks("oc_test_chat")
         card = build_cron_panel_card(tasks, active_tab="user")
-        action_blocks = [el for el in card["elements"] if el.get("tag") == "action"]
-        top_buttons = [btn["value"].get("action") for btn in action_blocks[0]["actions"]]
-        top_tabs = [btn["value"].get("tab") for btn in action_blocks[0]["actions"] if btn["value"].get("action") == "switch_cron_tab"]
+        self.assertEqual(card.get("schema"), "2.0")
+        body_els = card["body"]["elements"]
+        top_col_sets = [el for el in body_els if el.get("tag") == "column_set"]
+        top_vals = []
+        for col in top_col_sets[0]["columns"]:
+            for cel in col.get("elements", []):
+                for bh in cel.get("behaviors", []):
+                    if bh.get("type") == "callback" and isinstance(bh.get("value"), dict):
+                        top_vals.append(bh["value"])
+        top_buttons = [v.get("action") for v in top_vals]
+        top_tabs = [v.get("tab") for v in top_vals if v.get("action") == "switch_cron_tab"]
         self.assertIn("clear_completed_cron", top_buttons)
         self.assertIn("history", top_tabs)
 

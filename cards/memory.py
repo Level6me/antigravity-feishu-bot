@@ -4,8 +4,9 @@ import os
 import re
 from datetime import datetime
 
-from cards.common import create_footer, sanitize_feishu_markdown
+from cards.common import create_footer, sanitize_feishu_markdown, as_card_v2
 
+@as_card_v2
 def build_memory_card(memories, project_memory_summary=None, show_add_form: bool = False, page: int = 1, notice: str = ""):
     elements = []
     action_buttons = [
@@ -213,6 +214,7 @@ def _summarize_note_item(note_str: str) -> tuple[str, str]:
     return title, preview
 
 
+@as_card_v2
 def build_note_list_card(notes, expanded_idx=None, show_add_form: bool = False, page: int = 1, notice: str = ""):
     elements = []
     elements.append({
@@ -389,6 +391,7 @@ def build_note_list_card(notes, expanded_idx=None, show_add_form: bool = False, 
     }
 
 
+@as_card_v2
 def build_global_memory_card(memories):
     elements = [
         {

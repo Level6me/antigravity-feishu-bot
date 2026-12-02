@@ -6,7 +6,7 @@ from datetime import datetime
 from config import WORKSPACE_ROOT
 from logger import log
 
-from cards.common import create_footer
+from cards.common import create_footer, as_card_v2
 
 def _quick_git_branch(path: str) -> str:
     """Read `.git/HEAD` directly in <0.1ms without spawning a git subprocess."""
@@ -23,6 +23,7 @@ def _quick_git_branch(path: str) -> str:
     return ""
 
 
+@as_card_v2
 def build_dir_browser_card(
     active_project_path,
     recent_projects=None,

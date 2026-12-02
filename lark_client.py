@@ -574,7 +574,14 @@ def send_interactive_card_sdk(message_id, card_content):
         log.error(f"[send_interactive_card_sdk] Failed: {resp.msg}")
         return None
     try:
-        return json.loads(resp.raw.content).get("data", {}).get("message_id")
+        msg_id = json.loads(resp.raw.content).get("data", {}).get("message_id")
+        if msg_id and effective_card.get("schema") == "2.0":
+            try:
+                from state import app_state
+                app_state.register_v2_card_message(msg_id)
+            except Exception:
+                pass
+        return msg_id
     except Exception as e:
         log.warning(f"[send_interactive_card_sdk] Failed to parse response message_id: {e}")
         return None
@@ -677,6 +684,14 @@ def send_card_to_chat_sdk(chat_id, card_content):
     if resp.code != 0:
         log.error(f"[send_card_to_chat_sdk] Failed: {resp.msg}")
         return False
+    if effective_card.get("schema") == "2.0":
+        try:
+            msg_id = json.loads(resp.raw.content).get("data", {}).get("message_id")
+            if msg_id:
+                from state import app_state
+                app_state.register_v2_card_message(msg_id)
+        except Exception:
+            pass
     return True
 
 

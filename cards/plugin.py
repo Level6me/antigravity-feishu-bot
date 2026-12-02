@@ -1,7 +1,7 @@
 """Plugin management card builder with multi-tab support for antigravity-feishu-bot."""
 
 from datetime import datetime
-from cards.common import create_footer
+from cards.common import create_footer, as_card_v2
 from plugin_store import load_plugin_sources
 
 
@@ -51,6 +51,7 @@ FEATURED_REMOTE_PLUGINS = [
 ]
 
 
+@as_card_v2
 def build_plugin_panel_card(plugin_list: list, active_tab: str = "installed", active_form: str = "", notice: str = "") -> dict:
     """Build interactive card displaying installed plugins or plugin store sources with inline forms."""
     is_installed = active_tab == "installed"

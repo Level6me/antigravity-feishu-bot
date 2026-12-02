@@ -258,8 +258,8 @@ class TestCapacityHealthAndRelay(unittest.TestCase):
     def test_06_model_switch_card_shows_auto_relay_note(self):
         card_normal = build_model_switch_result_card("gemini-4-neon-high", "gemini-4-hydrogen-high", auto_relayed=False)
         card_relayed = build_model_switch_result_card("gemini-4-neon-high", "gemini-4-hydrogen-high", auto_relayed=True)
-        self.assertNotIn("无需手动 `/clear`", card_normal["elements"][0]["content"])
-        self.assertIn("无需手动 `/clear`", card_relayed["elements"][0]["content"])
+        self.assertNotIn("无需手动 `/clear`", (card_normal.get("body") or card_normal)["elements"][0]["content"])
+        self.assertIn("无需手动 `/clear`", (card_relayed.get("body") or card_relayed)["elements"][0]["content"])
 
 
 class TestExecutorCapacityErrorHandling(unittest.IsolatedAsyncioTestCase):

@@ -4,7 +4,7 @@ import os
 import re
 from datetime import datetime
 
-from cards.common import create_footer
+from cards.common import create_footer, as_card_v2
 
 def _parse_model_entry(entry_str):
     entry_str = entry_str.strip()
@@ -54,6 +54,7 @@ def _split_model_base_and_tier(m_id: str, m_label: str):
     return base_id, base_label, _TIER_SHORT_LABELS.get(raw_tier, raw_tier.capitalize())
 
 
+@as_card_v2
 def build_model_panel(
     available_models,
     current_model,
@@ -322,6 +323,7 @@ def build_model_panel(
     }
 
 
+@as_card_v2
 def build_model_switch_result_card(
     new_model,
     old_model,

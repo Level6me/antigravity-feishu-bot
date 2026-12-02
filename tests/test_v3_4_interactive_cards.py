@@ -200,7 +200,14 @@ class TestV34InteractiveCards(unittest.IsolatedAsyncioTestCase):
         self.assertIn("switch_agent_mode", m_raw)
         # 1. Selected tier uses blue primary highlight without ✅ prefix
         self.assertNotIn("✅ High", m_raw)
-        col_sets = [el for el in m_card["elements"] if el.get("tag") == "column_set"]
+        m_elems = (m_card.get("body") or m_card)["elements"]
+        col_sets = [
+            el for el in m_elems
+            if el.get("tag") == "column_set"
+            and el.get("columns")
+            and el["columns"][0].get("elements")
+            and el["columns"][0]["elements"][0].get("tag") == "markdown"
+        ]
         row_titles = [cs["columns"][0]["elements"][0]["content"] for cs in col_sets]
         # 2. Gemini 3.8 Flash is placed directly below Gemini 4 Argon
         argon_pos = next(i for i, t in enumerate(row_titles) if "Gemini 4 Argon" in t)
@@ -218,7 +225,7 @@ class TestV34InteractiveCards(unittest.IsolatedAsyncioTestCase):
 
         h_common = CardBuilder.build_help_card(is_admin_user=False, active_tab="common")
         h_raw = json.dumps(h_common, ensure_ascii=False)
-        h_md = "\n".join(el.get("content", "") for el in h_common["elements"] if el.get("tag") == "markdown")
+        h_md = "\n".join(el.get("content", "") for el in (h_common.get("body") or h_common)["elements"] if el.get("tag") == "markdown")
         self.assertIn("help_switch_tab", h_raw)
         self.assertIn("/model", h_md)
         self.assertNotIn("/agyplugin", h_md)  # Filtered out in "common" tab markdown body
@@ -341,6 +348,52 @@ class TestV34InteractiveCards(unittest.IsolatedAsyncioTestCase):
         finally:
             _CARDKIT_CAPABILITY_STATE["supported"] = orig_state
 
+
+
+    def test_11_tier1_tier2_cards_upgraded_to_v2_and_tier3_kept_v1(self):
+        from card_builder import CardBuilder
+        from plugins.macos_desktop_tools.plugin import build_mac_health_card
+
+        v2_cards = [
+            CardBuilder.build_quota_card({"error": None, "groups": [], "total_models": 0}),
+            CardBuilder.build_context_card({"session_id": "s1", "model": "m1", "total_tokens": 100}),
+            CardBuilder.build_help_card(is_admin_user=False),
+            CardBuilder.build_status_card("1%", 50, "1m", "online", 0, err_logs="ERROR sample traceback"),
+            CardBuilder.build_memory_card([]),
+            CardBuilder.build_note_list_card([]),
+            CardBuilder.build_global_memory_card([]),
+            CardBuilder.build_dir_browser_card("/tmp", []),
+            CardBuilder.build_desktop_panel_card([]),
+            CardBuilder.build_model_panel(["gemini-4-neon-high Gemini 4 Neon (High)"], "gemini-4-neon-high"),
+            CardBuilder.build_model_switch_result_card("gemini-4-neon-high", "gemini-3.8-flash-high"),
+            CardBuilder.build_mcp_panel_card({}),
+            CardBuilder.build_skill_panel_card([]),
+            CardBuilder.build_plugin_panel_card([]),
+            CardBuilder.build_agy_plugin_panel_card([]),
+            CardBuilder.build_cron_panel_card([]),
+            CardBuilder.build_typesafe_config_card(""),
+            CardBuilder.build_typesafe_tier_menu_card(),
+            build_mac_health_card({"disk_path": "/", "disk_pct": 50.0, "disk_total_gb": 100.0, "disk_used_gb": 50.0, "disk_free_gb": 50.0, "disk_warning": False, "disk_warn_pct": 92.0, "memory": "50%", "load_avg": "1.0", "desktop_ls": {"online": True}}),
+        ]
+        for idx, c in enumerate(v2_cards):
+            self.assertEqual(c.get("schema"), "2.0", f"Tier1/2 card #{idx} should be Schema 2.0")
+            self.assertIn("body", c)
+            self.assertIsInstance(c["body"].get("elements"), list)
+        self.assertIn("collapsible_panel", json.dumps(v2_cards[3], ensure_ascii=False))
+
+        v1_cards = [
+            CardBuilder.build_acp_permission_card("tok1", {"toolCall": {"title": "run"}, "options": [{"optionId": "allow", "name": "允许"}]}),
+            CardBuilder.build_l3_high_risk_confirm_card("cmd", "reason", "tok2"),
+            CardBuilder.build_budget_pause_card("q", reason="预算暂停", elapsed_seconds=60),
+            CardBuilder.build_capacity_choice_card("m1", user_text="q", candidate_models=[{"id": "m2", "label": "M2"}]),
+            CardBuilder.build_stall_warning_card("q", 30, 15),
+            CardBuilder.build_no_update_card("v3.4"),
+            CardBuilder.build_auth_hint_card(),
+            CardBuilder.build_cron_start_card({"name": "t", "prompt": "p"}),
+        ]
+        for idx, c in enumerate(v1_cards):
+            self.assertNotEqual(c.get("schema"), "2.0", f"Tier3 card #{idx} must stay Card 1.0")
+            self.assertIn("elements", c)
 
 if __name__ == "__main__":
     unittest.main()
