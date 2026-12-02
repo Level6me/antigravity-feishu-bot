@@ -211,17 +211,23 @@ def _convert_element_v1_to_v2(el: dict, stream_state: dict) -> list:
 
     if tag == "action":
         cols = []
+        btn_labels = []
         standalone = []
         for item in (el.get("actions") or []):
             if not isinstance(item, dict):
                 continue
             item_tag = item.get("tag")
             if item_tag == "button":
+                v2_b = _convert_button_v1_to_v2(item)
+                if "width" not in item:
+                    v2_b["width"] = "fill"
+                txt = (v2_b.get("text") or {}).get("content", "")
+                btn_labels.append(str(txt))
                 cols.append({
                     "tag": "column",
                     "width": "weighted",
                     "weight": 1,
-                    "elements": [_convert_button_v1_to_v2(item)],
+                    "elements": [v2_b],
                 })
             elif item_tag in ("select_static", "input"):
                 copied = dict(item)
@@ -229,13 +235,37 @@ def _convert_element_v1_to_v2(el: dict, stream_state: dict) -> list:
                     copied["value"] = _inject_v2_schema_marker(copied["value"])
                 standalone.append(copied)
         out = []
-        if cols:
+        n_cols = len(cols)
+        if n_cols == 1:
             out.append({
                 "tag": "column_set",
-                "flex_mode": "flow",
+                "flex_mode": "none",
                 "horizontal_spacing": "small",
                 "columns": cols,
             })
+        elif n_cols == 2:
+            out.append({
+                "tag": "column_set",
+                "flex_mode": "bisect",
+                "horizontal_spacing": "small",
+                "columns": cols,
+            })
+        elif n_cols == 3 and max((len(lb) for lb in btn_labels), default=0) <= 6:
+            out.append({
+                "tag": "column_set",
+                "flex_mode": "trisect",
+                "horizontal_spacing": "small",
+                "columns": cols,
+            })
+        elif n_cols >= 3:
+            for idx in range(0, n_cols, 2):
+                chunk = cols[idx:idx + 2]
+                out.append({
+                    "tag": "column_set",
+                    "flex_mode": "bisect" if len(chunk) == 2 else "none",
+                    "horizontal_spacing": "small",
+                    "columns": chunk,
+                })
         out.extend(standalone)
         return out
 

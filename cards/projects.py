@@ -82,53 +82,69 @@ def build_dir_browser_card(
         header_md += f"\n\n💡 {notice}"
     elements.append({"tag": "markdown", "content": header_md})
 
-    top_actions = [
-        {
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": "🔼 收起新建框" if active_form == "create" else "➕ 新建 / 克隆项目"},
-            "type": "primary" if active_form != "create" else "default",
-            "value": {
-                "action": "toggle_project_form",
-                "form": "" if active_form == "create" else "create",
-                "page": recent_page,
-            },
-        },
-        {
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": "🔼 收起路径框" if active_form == "root" else ("⚙️ 默认存放目录" if desktop_mode else "⚙️ 设置根目录")},
-            "type": "default" if active_form != "root" else "primary",
-            "value": {
-                "action": "toggle_project_form",
-                "form": "" if active_form == "root" else "root",
-                "page": recent_page,
-            },
-        },
-    ]
-
     if desktop_mode:
-        top_actions.append({
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": "🔼 返回桌面项目" if active_form == "import" else "📥 导入本地项目"},
-            "type": "primary" if active_form == "import" else "default",
-            "value": {
-                "action": "toggle_project_form",
-                "form": "" if active_form == "import" else "import",
-                "page": 1,
-            },
-        })
-        if active_project_path and os.path.isdir(str(active_project_path)):
-            top_actions.append({
+        # 严格 2×2 等宽网格：第 1 行项目操作，第 2 行目录与桌面联动
+        top_actions = [
+            {
                 "tag": "button",
-                "text": {"tag": "plain_text", "content": "🖥️ 桌面端打开当前项目"},
+                "text": {"tag": "plain_text", "content": "🔼 收起新建" if active_form == "create" else "➕ 新建 / 克隆"},
+                "type": "primary" if active_form != "create" else "default",
+                "value": {
+                    "action": "toggle_project_form",
+                    "form": "" if active_form == "create" else "create",
+                    "page": recent_page,
+                },
+            },
+            {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "🔼 返回桌面库" if active_form == "import" else "📥 导入本地"},
+                "type": "primary" if active_form == "import" else "default",
+                "value": {
+                    "action": "toggle_project_form",
+                    "form": "" if active_form == "import" else "import",
+                    "page": 1,
+                },
+            },
+            {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "🔼 收起路径" if active_form == "root" else "⚙️ 项目根目录"},
+                "type": "primary" if active_form == "root" else "default",
+                "value": {
+                    "action": "toggle_project_form",
+                    "form": "" if active_form == "root" else "root",
+                    "page": recent_page,
+                },
+            },
+            {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "💬 桌面会话"},
                 "type": "default",
-                "value": {"action": "open_project_in_desktop", "path": str(active_project_path)},
-            })
-        top_actions.append({
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": "💬 查看桌面会话"},
-            "type": "default",
-            "value": {"action": "user_choice", "choice": "/desktop", "label": "查看桌面会话"},
-        })
+                "value": {"action": "user_choice", "choice": "/desktop", "label": "查看桌面会话"},
+            },
+        ]
+    else:
+        top_actions = [
+            {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "🔼 收起新建框" if active_form == "create" else "➕ 新建 / 克隆项目"},
+                "type": "primary" if active_form != "create" else "default",
+                "value": {
+                    "action": "toggle_project_form",
+                    "form": "" if active_form == "create" else "create",
+                    "page": recent_page,
+                },
+            },
+            {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "🔼 收起路径框" if active_form == "root" else "⚙️ 设置根目录"},
+                "type": "default" if active_form != "root" else "primary",
+                "value": {
+                    "action": "toggle_project_form",
+                    "form": "" if active_form == "root" else "root",
+                    "page": recent_page,
+                },
+            },
+        ]
 
     elements.append({
         "tag": "action",
@@ -467,19 +483,27 @@ def build_dir_browser_card(
                     ]
                 })
             else:
+                if desktop_mode and os.path.isdir(str(p)):
+                    active_btn = {
+                        "tag": "button",
+                        "size": "small",
+                        "text": {"tag": "plain_text", "content": "🖥️ 桌面打开"},
+                        "type": "default",
+                        "value": {"action": "open_project_in_desktop", "path": str(p)},
+                    }
+                else:
+                    active_btn = {
+                        "tag": "button",
+                        "size": "small",
+                        "text": {"tag": "plain_text", "content": "✅ 当前活跃"},
+                        "type": "default",
+                        "disabled": True,
+                    }
                 columns.append({
                     "tag": "column",
                     "width": "auto",
                     "vertical_align": "center",
-                    "elements": [
-                        {
-                            "tag": "button",
-                            "size": "small",
-                            "text": {"tag": "plain_text", "content": "✅ 当前活跃"},
-                            "type": "default",
-                            "disabled": True,
-                        }
-                    ]
+                    "elements": [active_btn],
                 })
 
             elements.append({

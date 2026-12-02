@@ -589,8 +589,15 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
             self.assertIn("MacDeskApp", s_desk)
             self.assertNotIn("Downloads_noise", s_desk)
             self.assertIn("Antigravity 桌面端项目库", s_desk)
-            self.assertIn("🖥️ 桌面端打开当前项目", s_desk)
+            self.assertIn("🖥️ 桌面打开", s_desk)
             self.assertIn("open_project_in_desktop", s_desk)
+            # Verify top buttons are laid out as two clean 2-column bisect rows (2x2 grid)
+            top_bisect_rows = [
+                el for el in card_desk["body"]["elements"][1:3]
+                if el.get("tag") == "column_set" and el.get("flex_mode") == "bisect"
+            ]
+            self.assertEqual(len(top_bisect_rows), 2)
+            self.assertEqual([len(r["columns"]) for r in top_bisect_rows], [2, 2])
 
             # 1b. Feishu -> Desktop: register_project_in_desktop writes official schema & is idempotent
             reg1 = desktop_bridge.register_project_in_desktop(proj_feishu_new, name="FeishuNewApp")
@@ -739,7 +746,7 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
             s_reg = json.dumps(card_reg, ensure_ascii=False)
             self.assertIn("Antigravity 桌面端项目列表", s_reg)
             self.assertIn("my_git_app", s_reg)
-            self.assertIn("📥 导入本地项目", s_reg)
+            self.assertIn("📥 导入本地", s_reg)
             self.assertNotIn("可一键导入的本地项目", s_reg)
 
             # Opening `active_form="import"` shows remaining unregistered candidates (excluding my_git_app)
@@ -748,7 +755,7 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
             self.assertIn("发现可一键导入至 Antigravity 桌面端的本地项目", s_imp)
             self.assertIn("desk_proto", s_imp)
             self.assertIn("antigravity-feishu-bot", s_imp)
-            self.assertIn("🔼 返回桌面项目", s_imp)
+            self.assertIn("🔼 返回桌面库", s_imp)
 
         # CLI mode: discover_desktop_candidate_projects returns []
         with patch.dict(os.environ, {"FEISHU_BOT_FLAVOR": "cli", "HOME": fake_home}, clear=True):
