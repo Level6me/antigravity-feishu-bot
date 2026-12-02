@@ -655,10 +655,13 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
         hist_proj = os.path.join(fake_home, "antigravity-feishu-bot")
         downloads_dir = os.path.join(fake_home, "Downloads")
         random_empty = os.path.join(gh_dir, "not_a_project_dir")
+        scratch_dir = os.path.join(self.desktop_home, "scratch")
+        scratch_proj = os.path.join(scratch_dir, "desk_proto")
         os.makedirs(os.path.join(repo_a, ".git"), exist_ok=True)
         os.makedirs(hist_proj, exist_ok=True)
         os.makedirs(downloads_dir, exist_ok=True)
         os.makedirs(random_empty, exist_ok=True)
+        os.makedirs(scratch_proj, exist_ok=True)
 
         # Seed Antigravity Desktop conversation_summaries.db with hist_proj + noise (~ and /var/folders)
         os.makedirs(self.desktop_home, exist_ok=True)
@@ -685,40 +688,54 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
         with open(os.path.join(cfg_projects_dir, "default-cli-project.json"), "w", encoding="utf-8") as f:
             json.dump({"id": "default-cli-project", "name": "CLI Project", "projectResources": {}}, f)
 
+        app_storage_file = os.path.join(self.tmp.name, "app_storage.json")
+        with open(app_storage_file, "w", encoding="utf-8") as f:
+            json.dump({"new-convo-last-selected-project": "outside-of-project"}, f)
+
         env = dict(self._desktop_env())
         env["HOME"] = fake_home
+        env["ANTIGRAVITY_APP_STORAGE_PATH"] = app_storage_file
 
         with patch.dict(os.environ, env, clear=True), \
              patch.object(config, "WORKSPACE_ROOT", fake_home), \
              patch("cards.projects.WORKSPACE_ROOT", fake_home):
-            # Smart default workspace root prefers ~/github over ~
+            # Project root automatically follows Antigravity Desktop's official scratch directory
             self.assertEqual(
                 os.path.realpath(desktop_bridge.resolve_default_desktop_workspace_root(None)),
-                os.path.realpath(gh_dir),
+                os.path.realpath(scratch_dir),
             )
+            self.assertEqual(desktop_bridge.get_desktop_active_project_path(), "")
 
-            # Candidate discovery finds desktop history + git repo, ignores ~/Downloads, ~, and non-project dirs
-            cands = desktop_bridge.discover_desktop_candidate_projects(workspace_root=gh_dir)
+            # Candidate discovery finds desktop scratch + desktop history + git repo, ignores ~/Downloads & non-project dirs
+            cands = desktop_bridge.discover_desktop_candidate_projects(workspace_root=scratch_dir)
             cand_names = [c["name"] for c in cands]
-            self.assertEqual(cand_names, ["antigravity-feishu-bot", "my_git_app"])
-            self.assertEqual(cands[0]["source"], "desktop_history")
-            self.assertEqual(cands[1]["source"], "local_repo")
+            self.assertEqual(cand_names, ["desk_proto", "antigravity-feishu-bot", "my_git_app"])
+            self.assertEqual(cands[0]["source"], "desktop_scratch")
+            self.assertEqual(cands[1]["source"], "desktop_history")
+            self.assertEqual(cands[2]["source"], "local_repo")
 
-            # Empty Desktop library `/project` card auto-surfaces one-click import list
-            card_empty = CardBuilder.build_dir_browser_card(fake_home, [], workspace_root=None)
+            # Empty Desktop library `/project` card auto-follows Desktop root & surfaces one-click import list
+            card_empty = CardBuilder.build_dir_browser_card("默认", [], workspace_root=None)
             s_empty = json.dumps(card_empty, ensure_ascii=False)
+            self.assertIn("项目根目录（跟随桌面端）", s_empty)
+            self.assertIn(scratch_dir, s_empty)
             self.assertIn("可一键导入的本地项目", s_empty)
             self.assertIn("➕ 导入并切换", s_empty)
+            self.assertIn("desk_proto", s_empty)
+            self.assertIn("桌面默认目录", s_empty)
             self.assertIn("antigravity-feishu-bot", s_empty)
             self.assertIn("my_git_app", s_empty)
-            self.assertIn(gh_dir, s_empty)
             self.assertNotIn("Downloads", s_empty)
             self.assertNotIn("not_a_project_dir", s_empty)
 
-            # Register one project -> main card switches to Desktop registry view & exposes import toggle
+            # Register one project & select it in app_storage -> get_desktop_active_project_path follows it
             reg = desktop_bridge.register_project_in_desktop(repo_a)
             self.assertTrue(reg["ok"])
-            card_reg = CardBuilder.build_dir_browser_card(repo_a, [], workspace_root=None)
+            with open(app_storage_file, "w", encoding="utf-8") as f:
+                json.dump({"new-convo-last-selected-project": reg["id"]}, f)
+            self.assertEqual(os.path.realpath(desktop_bridge.get_desktop_active_project_path()), os.path.realpath(repo_a))
+
+            card_reg = CardBuilder.build_dir_browser_card("默认", [], workspace_root=None)
             s_reg = json.dumps(card_reg, ensure_ascii=False)
             self.assertIn("Antigravity 桌面端项目列表", s_reg)
             self.assertIn("my_git_app", s_reg)
@@ -729,6 +746,7 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
             card_imp = CardBuilder.build_dir_browser_card(repo_a, [], workspace_root=None, active_form="import")
             s_imp = json.dumps(card_imp, ensure_ascii=False)
             self.assertIn("发现可一键导入至 Antigravity 桌面端的本地项目", s_imp)
+            self.assertIn("desk_proto", s_imp)
             self.assertIn("antigravity-feishu-bot", s_imp)
             self.assertIn("🔼 返回桌面项目", s_imp)
 

@@ -1403,6 +1403,7 @@ def _do_p2_card_action_trigger_impl(data: P2CardActionTrigger) -> P2CardActionTr
                 try:
                     from utils.desktop_bridge import resolve_default_desktop_workspace_root
                     parent_p = resolve_default_desktop_workspace_root(ws_root)
+                    os.makedirs(parent_p, exist_ok=True)
                 except Exception:
                     parent_p = os.path.abspath(os.path.expanduser(ws_root if ws_root and os.path.isdir(ws_root) else WORKSPACE_ROOT))
             else:

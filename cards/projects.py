@@ -35,28 +35,42 @@ def build_dir_browser_card(
     elements = []
 
     proj_root = workspace_root if workspace_root else WORKSPACE_ROOT
-    active_branch = _quick_git_branch(active_project_path) if (active_project_path and os.path.isdir(str(active_project_path))) else ""
-    branch_badge = f"  ·  🌿 `{active_branch}`" if active_branch else ""
 
     desktop_mode = False
     desktop_real_paths = set()
     desktop_projects = []
+    following_desktop_root = False
     try:
         import config as _cfg
         desktop_mode = _cfg.is_desktop_flavor()
         if desktop_mode:
-            from utils.desktop_bridge import list_desktop_projects, resolve_default_desktop_workspace_root
+            from utils.desktop_bridge import (
+                get_desktop_active_project_path,
+                get_desktop_scratch_dir,
+                list_desktop_projects,
+                resolve_default_desktop_workspace_root,
+            )
             desktop_projects = list_desktop_projects()
             desktop_real_paths = {dp["real_path"] for dp in desktop_projects if dp.get("real_path")}
             proj_root = resolve_default_desktop_workspace_root(workspace_root)
+            scratch_dir = get_desktop_scratch_dir()
+            following_desktop_root = (
+                os.path.normpath(os.path.abspath(proj_root)) == os.path.normpath(os.path.abspath(scratch_dir))
+            )
+            if str(active_project_path or "").strip() in ("", "默认", "Default") or not os.path.exists(str(active_project_path)):
+                active_project_path = get_desktop_active_project_path() or proj_root
     except Exception:
         desktop_mode = False
 
+    active_branch = _quick_git_branch(active_project_path) if (active_project_path and os.path.isdir(str(active_project_path))) else ""
+    branch_badge = f"  ·  🌿 `{active_branch}`" if active_branch else ""
+
     if desktop_mode:
+        root_label = "⚙️ **项目根目录（跟随桌面端）**" if following_desktop_root else "⚙️ **新建/克隆默认目录**"
         header_md = (
             "🖥️ **项目列表来源**：Antigravity 桌面端项目库（与桌面端双向同步）\n"
             f"📂 **当前活跃工作区**：`{active_project_path}`{branch_badge}\n"
-            f"⚙️ **新建/克隆默认目录**：`{proj_root}`"
+            f"{root_label}：`{proj_root}`"
         )
     else:
         header_md = (
@@ -293,8 +307,15 @@ def build_dir_browser_card(
                 c_path = cand["path"]
                 c_name = cand["name"]
                 c_src = cand.get("source") or "local_repo"
-                src_icon = "🕘" if c_src == "desktop_history" else "📦"
-                src_label = " · 桌面会话" if c_src == "desktop_history" else ""
+                if c_src == "desktop_scratch":
+                    src_icon = "✨"
+                    src_label = " · 桌面默认目录"
+                elif c_src == "desktop_history":
+                    src_icon = "🕘"
+                    src_label = " · 桌面会话"
+                else:
+                    src_icon = "📦"
+                    src_label = ""
                 p_branch = _quick_git_branch(c_path)
                 br_tag = f" `({p_branch})`" if p_branch else ""
                 elements.append({

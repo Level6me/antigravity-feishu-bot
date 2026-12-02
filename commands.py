@@ -71,7 +71,16 @@ async def _handle_create_project(user_text, message_id, chat_id, session_data, r
 
     input_text = user_text.strip()
     ws_root = session_data.get("workspace_root")
-    parent_path = os.path.abspath(os.path.expanduser(ws_root if ws_root and os.path.exists(ws_root) else WORKSPACE_ROOT))
+    from config import is_desktop_flavor as _is_desk_flavor
+    if _is_desk_flavor():
+        try:
+            from utils.desktop_bridge import resolve_default_desktop_workspace_root
+            parent_path = resolve_default_desktop_workspace_root(ws_root)
+            os.makedirs(parent_path, exist_ok=True)
+        except Exception:
+            parent_path = os.path.abspath(os.path.expanduser(ws_root if ws_root and os.path.exists(ws_root) else WORKSPACE_ROOT))
+    else:
+        parent_path = os.path.abspath(os.path.expanduser(ws_root if ws_root and os.path.exists(ws_root) else WORKSPACE_ROOT))
     forbidden_sys_dirs = ("/etc", "/root", "/proc", "/sys", "/boot", "/dev", "/var/log")
     
     # Check if the input is an existing local directory
@@ -1235,14 +1244,27 @@ async def handle_slash_command(user_text, message_id, chat_id, session_data, run
         else:
             start_path = session_data.get("project", "默认")
             ws_root = session_data.get("workspace_root")
-            proj_root = ws_root if ws_root and os.path.exists(ws_root) else WORKSPACE_ROOT
-            
-            if start_path in ["默认", "Default"] or not os.path.exists(start_path):
-                start_path = proj_root
-            
+            from config import is_desktop_flavor as _is_desk_flavor
+            if _is_desk_flavor():
+                try:
+                    from utils.desktop_bridge import get_desktop_active_project_path, resolve_default_desktop_workspace_root
+                    proj_root = resolve_default_desktop_workspace_root(ws_root)
+                    if start_path in ["默认", "Default"] or not os.path.exists(start_path):
+                        start_path = get_desktop_active_project_path() or proj_root
+                except Exception:
+                    proj_root = ws_root if ws_root and os.path.exists(ws_root) else WORKSPACE_ROOT
+                    if start_path in ["默认", "Default"] or not os.path.exists(start_path):
+                        start_path = proj_root
+                card_ws_root = ws_root
+            else:
+                proj_root = ws_root if ws_root and os.path.exists(ws_root) else WORKSPACE_ROOT
+                if start_path in ["默认", "Default"] or not os.path.exists(start_path):
+                    start_path = proj_root
+                card_ws_root = proj_root
+
             recent_projects = session_data.get("recent_projects", [])
             ignored_projects = session_data.get("ignored_projects", [])
-            browser_card = CardBuilder.build_dir_browser_card(start_path, recent_projects, workspace_root=proj_root, ignored_projects=ignored_projects)
+            browser_card = CardBuilder.build_dir_browser_card(start_path, recent_projects, workspace_root=card_ws_root, ignored_projects=ignored_projects)
             await asyncio.get_running_loop().run_in_executor(None, lambda: send_interactive_card_sdk(message_id, browser_card))
             return True, user_text
 

@@ -379,12 +379,45 @@ def _looks_like_code_project(path: str) -> bool:
     return False
 
 
-def resolve_default_desktop_workspace_root(workspace_root: Optional[str] = None) -> str:
-    """Resolve a sensible default parent folder for new/cloned projects in Desktop mode.
+def get_desktop_scratch_dir() -> str:
+    """Return Antigravity 2.0 Desktop's official default scratch/project root (`~/.gemini/antigravity/scratch`)."""
+    return os.path.join(config.get_antigravity_desktop_home(), "scratch")
 
-    - Respects explicit `workspace_root` (from session) or `WORKSPACE_ROOT` env var.
-    - When falling back to `~`, prefers common code directories (e.g. `~/github`, `~/Projects`)
-      if present, avoiding polluting the macOS home directory directly.
+
+def _get_desktop_app_storage_path() -> str:
+    override = os.getenv("ANTIGRAVITY_APP_STORAGE_PATH", "").strip()
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    if sys.platform == "darwin":
+        return os.path.expanduser("~/Library/Application Support/Antigravity/app_storage.json")
+    return os.path.expanduser("~/.config/Antigravity/app_storage.json")
+
+
+def get_desktop_active_project_path() -> str:
+    """Return the local directory path of the currently selected Antigravity Desktop project, if any."""
+    if not config.is_desktop_flavor():
+        return ""
+    storage = _load_json_safe(_get_desktop_app_storage_path())
+    if not isinstance(storage, dict):
+        return ""
+    selected_id = str(storage.get("new-convo-last-selected-project") or "").strip()
+    if not selected_id or selected_id in ("outside-of-project", "default-cli-project"):
+        return ""
+    for dp in list_desktop_projects():
+        if dp.get("id") == selected_id and dp.get("path") and os.path.isdir(dp["path"]):
+            return dp["path"]
+    return ""
+
+
+def resolve_default_desktop_workspace_root(workspace_root: Optional[str] = None) -> str:
+    """Resolve the default project root directory for Desktop mode.
+
+    Priority:
+      1. Explicit user-configured `workspace_root` (session override)
+      2. Explicit `WORKSPACE_ROOT` environment variable
+      3. Antigravity 2.0 Desktop's official project/scratch directory (`~/.gemini/antigravity/scratch`)
+         so projects created in Feishu and Desktop live in the exact same directory.
+      4. Fallback to common code directory (`~/github`, `~/Projects`, ...) or `config.WORKSPACE_ROOT`.
     """
     if workspace_root and str(workspace_root).strip():
         cand = os.path.abspath(os.path.expanduser(str(workspace_root).strip()))
@@ -395,15 +428,17 @@ def resolve_default_desktop_workspace_root(workspace_root: Optional[str] = None)
         cand = os.path.abspath(os.path.expanduser(env_ws))
         if os.path.isdir(cand):
             return cand
-    fallback = os.path.abspath(os.path.expanduser(config.WORKSPACE_ROOT))
     if config.is_desktop_flavor():
+        scratch_dir = get_desktop_scratch_dir()
+        desktop_home = config.get_antigravity_desktop_home()
+        if os.path.isdir(scratch_dir) or os.path.isdir(desktop_home):
+            return scratch_dir
         home_dir = os.path.abspath(os.path.expanduser("~"))
-        if os.path.realpath(fallback) == os.path.realpath(home_dir):
-            for name in _COMMON_CODE_ROOT_NAMES:
-                cand = os.path.join(home_dir, name)
-                if os.path.isdir(cand):
-                    return cand
-    return fallback
+        for name in _COMMON_CODE_ROOT_NAMES:
+            cand = os.path.join(home_dir, name)
+            if os.path.isdir(cand):
+                return cand
+    return os.path.abspath(os.path.expanduser(config.WORKSPACE_ROOT))
 
 
 def discover_desktop_candidate_projects(
@@ -415,6 +450,7 @@ def discover_desktop_candidate_projects(
 
     Strictly active in Desktop flavor (`config.is_desktop_flavor()`); CLI mode always returns `[]`.
     Sources (in priority order):
+      0. Projects inside Antigravity Desktop's official scratch/project root (`~/.gemini/antigravity/scratch/*`)
       1. Recent concrete workspaces in `~/.gemini/antigravity/conversation_summaries.db`
       2. Code repositories inside clean code roots (non-home `workspace_root`, `~/github`, `~/Projects`, etc.)
          NEVER scans `~` directly, so `Desktop`/`Downloads`/`Documents` are excluded.
@@ -428,6 +464,44 @@ def discover_desktop_candidate_projects(
     seen_real: set[str] = set(excluded)
     seen_ids: set[Any] = {_path_identity_key(p) for p in excluded if p}
     candidates: List[Dict[str, Any]] = []
+
+    # 0. Antigravity Desktop default scratch/project root subdirectories (~/.gemini/antigravity/scratch/*)
+    scratch_dir = get_desktop_scratch_dir()
+    if os.path.isdir(scratch_dir):
+        scratch_entries: List[Tuple[float, Dict[str, Any]]] = []
+        try:
+            for entry in os.listdir(scratch_dir):
+                if entry.startswith(".") or entry in _IGNORED_SCAN_DIR_NAMES:
+                    continue
+                full_p = os.path.join(scratch_dir, entry)
+                if not os.path.isdir(full_p):
+                    continue
+                real_p = os.path.realpath(full_p)
+                pid_key = _path_identity_key(full_p)
+                if real_p in seen_real or pid_key in seen_ids:
+                    continue
+                seen_real.add(real_p)
+                seen_ids.add(pid_key)
+                try:
+                    mtime = os.path.getmtime(full_p)
+                except Exception:
+                    mtime = 0.0
+                scratch_entries.append((
+                    mtime,
+                    {
+                        "name": entry,
+                        "path": full_p,
+                        "real_path": real_p,
+                        "source": "desktop_scratch",
+                    },
+                ))
+        except Exception:
+            pass
+        scratch_entries.sort(key=lambda item: (-item[0], item[1]["name"].lower()))
+        for _, info in scratch_entries:
+            candidates.append(info)
+            if len(candidates) >= limit:
+                return candidates
 
     # 1. Recent concrete workspaces from Antigravity Desktop conversation_summaries.db
     db_path = os.path.join(config.get_antigravity_desktop_home(), "conversation_summaries.db")
