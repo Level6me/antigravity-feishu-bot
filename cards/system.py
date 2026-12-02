@@ -232,6 +232,7 @@ _HELP_STATIC_COMMANDS = {
     "/pluginreload", "/mcp", "/agyplugin", "/skills", "/skill", "/stop", "/s1", "/sys1", "/system1",
     "/ping", "/update", "/help", "/user", "/auth", "/transport", "/perm", "/perms",
     "/desktop", "/pull", "/pull-desktop",
+    "/screen", "/clip", "/focus", "/awake", "/macnotify", "/machealth",
 }
 
 
@@ -267,10 +268,20 @@ def build_help_card(is_admin_user: bool = False, plugins=None, active_tab: str =
         for t_key, label in tab_defs
     ]
 
+    try:
+        import config as _cfg
+        desktop_mode = _cfg.is_desktop_flavor()
+    except Exception:
+        desktop_mode = False
+
+    intro_text = "🤖 **欢迎使用 Antigravity 智能助理控制台！**\n点击下方分类标签毫秒级切换视图，或点击底部按钮一键唤起面板："
+    if desktop_mode:
+        intro_text += "\n🖥️ *当前运行形态：**Antigravity 桌面端模式**（`/quota` `/mcp` `/skills` `/agyplugin` `/brain` `/context` 已适配桌面端；`/mode` `/adddir` `/steer` 作用于后台 ACP 会话）*"
+
     elements = [
         {
             "tag": "markdown",
-            "content": "🤖 **欢迎使用 Antigravity 智能助理控制台！**\n点击下方分类标签毫秒级切换视图，或点击底部按钮一键唤起面板：",
+            "content": intro_text,
         },
         {
             "tag": "action",
@@ -304,7 +315,7 @@ def build_help_card(is_admin_user: bool = False, plugins=None, active_tab: str =
                     "📁 **项目与工作区工程：**\n"
                     "• `/project` : 弹出项目管理器（支持内联新建/克隆项目、设根目录、置顶切换与翻页）\n"
                     "• `/adddir [add|remove|clear|路径]` : 挂载/管理额外工作区目录（多仓库协同 `--add-dir`）\n"
-                    "• `/mode [auto|accept-edits|plan]` : 切换 CLI 执行模式（支持 ACP 原地热切换）\n"
+                    f"• `/mode [auto|accept-edits|plan]` : 切换{'后台 ACP' if desktop_mode else 'CLI'} 执行模式（支持 ACP 原地热切换）\n"
                     "• `/note` : 记事本看板（支持内联添加、原卡展开详情、删除与清空）\n"
                     "• `/cron`（或 `/schedule`）: 定时任务与周期 AI 巡检调度中心（支持可视化表单创建）\n"
                     "• `/quota` : 查询 Google AI Pro 套餐官方剩余额度看板\n"
@@ -320,13 +331,13 @@ def build_help_card(is_admin_user: bool = False, plugins=None, active_tab: str =
                 "tag": "markdown",
                 "content": (
                     "⚡ **系统管理、ACP 与生态扩展：**\n"
-                    "• `/desktop [附加任务|status|auto on|off|unlink]` : 一键将当前会话接力至 Antigravity 桌面端界面\n"
+                    "• `/desktop [任务|list|search|bind|send|tree|cron|status|auto on|off|notify on|off]` : Antigravity 桌面端全功能联动（接力、检索、续聊、子 Agent 树、完成自动推送）\n"
                     "• `/pull`（或 `/pull-desktop`）: 从关联的桌面端会话拉回最新对话与进展到飞书\n"
                     "• `/steer <追加内容>` : 向运行中的 ACP 会话排队追加指令（当前回合结束后自动续跑，无需 `/stop`）\n"
                     "• `/plugin [reload]` : 管理**机器人扩展插件**（查看、GitHub 安装与热重载）\n"
                     "• `/skills [list|add|search|use|unuse|enable|disable|install ...]` : 弹出 Antigravity Skills 技能管理中心\n"
-                    "• `/agyplugin [list|install|validate|enable|disable|uninstall|import ...]` : 弹出 `agy` 原生 CLI 插件管理中心\n"
-                    "• `/mcp [list|enable|disable|remove|add ...]` : 弹出 `agy` 原生 MCP 服务管理中心\n"
+                    f"• `/agyplugin [list|install|validate|enable|disable|uninstall|import ...]` : 弹出 {'Antigravity 原生' if desktop_mode else '`agy` 原生 CLI'} 插件管理中心\n"
+                    f"• `/mcp [list|enable|disable|remove|add ...]` : 弹出 {'Antigravity 原生' if desktop_mode else '`agy` 原生'} MCP 服务管理中心\n"
                     "• `/stop` : 中止当前会话中正在执行的后台任务\n"
                     "• `/s1` : 打开 System One 决策网关控制台（支持表单无痕配置凭据）\n"
                     "• `/ping` : 检测机器人在线状态与响应连通性\n"
@@ -335,6 +346,21 @@ def build_help_card(is_admin_user: bool = False, plugins=None, active_tab: str =
                 ),
             },
         ])
+
+        if desktop_mode:
+            elements.append({"tag": "hr"})
+            elements.append({
+                "tag": "markdown",
+                "content": (
+                    "🍎 **macOS 桌面端专属提效工具：**\n"
+                    "• `/screen [full|app]` : 远程抓取 Mac 全屏或 Antigravity 窗口截图直传飞书\n"
+                    "• `/clip [get|set <内容>]` : Mac 剪贴板双向桥接（自动脱敏敏感凭据）\n"
+                    "• `/focus [project|应用名]` : 一键前置唤醒 Antigravity 桌面端窗口\n"
+                    "• `/awake [on|60m|off|status]` : 长任务防休眠锁（`caffeinate`）\n"
+                    "• `/macnotify <标题> | <内容>` : 触发 Mac 系统原生通知横幅\n"
+                    "• `/machealth` : Mac 磁盘/内存/负载健康看板（超过 92% 自动低磁盘预警）"
+                ),
+            })
 
         # 动态渲染已启用的第三方/硬件扩展插件命令（自动去重内置核心指令）
         dynamic_plugin_lines = []
@@ -488,10 +514,23 @@ def build_status_card(cpu, mem_mb, uptime_str, status, restarts, err_logs="", gi
     warm_line = f"\n- **ACP 温池活跃会话**：{warm_sessions} 个" if warm_sessions is not None else ""
     load_line = f"\n- **系统平均负载 (1/5/15m)**：`{load_avg}`" if load_avg else ""
 
+    desktop_block = ""
+    if bot_stats.get("bot_flavor") == "desktop":
+        d_ls = bot_stats.get("desktop_ls") if isinstance(bot_stats.get("desktop_ls"), dict) else {}
+        host_mode = "原生 Sidecar 托管" if d_ls.get("sidecar_active") else "独立 PM2 桌面模式"
+        ls_addr = d_ls.get("ls_address") or ""
+        if d_ls.get("online"):
+            ls_line = f"🟢 在线 (`{ls_addr}`)"
+        elif ls_addr:
+            ls_line = f"🔴 离线 (`{ls_addr}`)"
+        else:
+            ls_line = "⚪ 未检测到活跃 LS"
+        desktop_block = f"\n**运行形态**：🖥️ Antigravity 桌面端（{host_mode}）\n**Desktop LS**：{ls_line}"
+
     elements = [
         {
             "tag": "markdown",
-            "content": f"**服务状态**：{status_emoji} {status.upper()}\n**运行时长**：{uptime_str}\n**重启次数**：{restarts} 次"
+            "content": f"**服务状态**：{status_emoji} {status.upper()}{desktop_block}\n**运行时长**：{uptime_str}\n**重启次数**：{restarts} 次"
         },
         {"tag": "hr"},
         {

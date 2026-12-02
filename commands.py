@@ -222,13 +222,16 @@ def save_model_cache_to_disk(models: list):
         log.warning(f"[ModelCache] Failed to save disk cache: {e}")
 
 async def _fetch_models_from_cli(timeout_sec: int = 25) -> list:
-    if not ANTIGRAVITY_BIN or not os.path.exists(ANTIGRAVITY_BIN):
-        log.warning(f"[ModelCache] ANTIGRAVITY_BIN invalid or not found: {ANTIGRAVITY_BIN}")
+    bin_path = ANTIGRAVITY_BIN
+    if bin_path and config.is_gui_launcher_binary(bin_path):
+        bin_path = config.find_antigravity_cli_bin()
+    if not bin_path or not os.path.exists(bin_path):
+        log.warning(f"[ModelCache] ANTIGRAVITY_BIN invalid or not found (cli-safe): {bin_path}")
         return []
     fetch_proc = None
     try:
         fetch_proc = await asyncio.create_subprocess_exec(
-            ANTIGRAVITY_BIN, "models",
+            bin_path, "models",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             stdin=subprocess.DEVNULL
@@ -436,6 +439,14 @@ def get_system_status_card_data(fetch_remote: bool = False):
         try:
             la1, la5, la15 = os.getloadavg()
             bot_stats["load_avg"] = f"{la1:.2f} / {la5:.2f} / {la15:.2f}"
+        except Exception:
+            pass
+        try:
+            desktop_mode = config.is_desktop_flavor()
+            bot_stats["bot_flavor"] = "desktop" if desktop_mode else "cli"
+            if desktop_mode:
+                from utils.desktop_bridge import probe_desktop_ls_health
+                bot_stats["desktop_ls"] = probe_desktop_ls_health(timeout=0.3)
         except Exception:
             pass
 
@@ -1138,13 +1149,21 @@ async def handle_slash_command(user_text, message_id, chat_id, session_data, run
 
     elif user_text.strip() == "/brain":
         memories = []
-        memory_file = get_global_memory_path()
-        try:
-            if os.path.exists(memory_file):
-                with open(memory_file, "r", encoding="utf-8") as f:
-                    memories = json.load(f)
-        except Exception as e:
-            log.error(f"Error reading memory file: {e}")
+        memory_files = config.get_global_memory_paths() if config.is_desktop_flavor() else [get_global_memory_path()]
+        seen_mem_keys = set()
+        for memory_file in memory_files:
+            try:
+                if os.path.exists(memory_file):
+                    with open(memory_file, "r", encoding="utf-8") as f:
+                        loaded = json.load(f)
+                    if isinstance(loaded, list):
+                        for item in loaded:
+                            dedup_k = json.dumps(item, sort_keys=True, ensure_ascii=False) if isinstance(item, (dict, list)) else str(item)
+                            if dedup_k not in seen_mem_keys:
+                                seen_mem_keys.add(dedup_k)
+                                memories.append(item)
+            except Exception as e:
+                log.error(f"Error reading memory file ({memory_file}): {e}")
             
         memory_card = CardBuilder.build_global_memory_card(memories)
         await asyncio.get_running_loop().run_in_executor(None, lambda: send_interactive_card_sdk(message_id, memory_card))
@@ -1281,7 +1300,11 @@ async def handle_slash_command(user_text, message_id, chat_id, session_data, run
             "default": "默认模式（按权限策略执行）",
         }
         if not args or args in ("status", "show"):
-            lines = [f"🎛️ **当前 CLI 执行模式**：`{cur_mode}`\n", "可选模式："]
+            if config.is_desktop_flavor():
+                header_line = f"🎛️ **当前后台 ACP 执行模式**：`{cur_mode}`\n*(提示：此模式仅作用于飞书后台 ACP 会话，不影响 Antigravity 桌面端 GUI 设置)*\n"
+            else:
+                header_line = f"🎛️ **当前 CLI 执行模式**：`{cur_mode}`\n"
+            lines = [header_line, "可选模式："]
             for k, desc in valid_modes.items():
                 mark = "✅" if k == cur_mode else "•"
                 lines.append(f"{mark} `/mode {k}` — {desc}")
@@ -1816,25 +1839,171 @@ async def handle_slash_command(user_text, message_id, chat_id, session_data, run
             )
             return True, user_text
 
-        from utils.desktop_bridge import handoff_to_desktop
+        from utils.desktop_bridge import (
+            bind_desktop_conversation,
+            continue_desktop_conversation,
+            get_desktop_agent_tree,
+            handoff_to_desktop,
+            list_desktop_conversations,
+            list_desktop_native_schedules,
+            probe_desktop_ls_health,
+            search_desktop_conversations,
+        )
 
         raw_arg = user_text[len(first_word):].strip()
         sub = raw_arg.lower()
+        sub_parts = raw_arg.split(None, 1)
+        sub_head = sub_parts[0].lower() if sub_parts else ""
+        sub_tail = sub_parts[1].strip() if len(sub_parts) > 1 else ""
         link = session_data.get("desktop_handoff") if isinstance(session_data.get("desktop_handoff"), dict) else {}
 
         if sub == "status":
             conv_id = link.get("desktop_conv_id") or "未绑定"
             proj_dir = link.get("project_dir") or session_data.get("project") or "默认"
             auto_flag = "开启" if session_data.get("desktop_auto_pull") else "关闭"
+            notify_flag = "开启" if session_data.get("desktop_notify") else "关闭"
             transport = link.get("transport") or "未触发"
+            ls_info = probe_desktop_ls_health(timeout=0.3)
+            ls_addr = ls_info.get("ls_address") or ""
+            ls_status = (
+                f"🟢 在线 (`{ls_addr}`)"
+                if ls_info.get("online")
+                else (f"🔴 离线/端口已变更 (`{ls_addr}`)" if ls_addr else "⚪ 未检测到活跃桌面端 LS")
+            )
             msg = (
                 "🖥️ **Antigravity 桌面端联动状态**\n\n"
+                f"• Desktop LS 状态：{ls_status}\n"
                 f"• 关联桌面端会话：`{conv_id}`\n"
                 f"• 工作区路径：`{proj_dir}`\n"
                 f"• 上次接力通道：`{transport}`\n"
-                f"• 自动拉取桌面端进展：{'✅ ' + auto_flag if session_data.get('desktop_auto_pull') else '⏸️ ' + auto_flag}"
+                f"• 自动拉取桌面端进展：{'✅ ' + auto_flag if session_data.get('desktop_auto_pull') else '⏸️ ' + auto_flag}\n"
+                f"• 桌面端完成自动推飞书：{'✅ ' + notify_flag if session_data.get('desktop_notify') else '⏸️ ' + notify_flag}"
             )
             await asyncio.get_running_loop().run_in_executor(None, lambda: send_reply_sdk(message_id, msg))
+            return True, user_text
+
+        if sub_head == "list":
+            convs = await asyncio.get_running_loop().run_in_executor(
+                None, lambda: list_desktop_conversations(limit=12)
+            )
+            if not convs:
+                msg = "📭 未发现 Antigravity 桌面端会话记录。"
+            else:
+                lines = [f"🖥️ **Antigravity 桌面端近期会话（共 {len(convs)} 条）**：\n"]
+                for idx, c in enumerate(convs, 1):
+                    st_icon = "🟢" if c.get("run_state") == "RUN_STATE_RUNNING" else "⚪"
+                    lines.append(f"{idx}. {st_icon} `{c['id'][:8]}` — {c['title']}")
+                lines.append("\n💡 使用 `/desktop bind <前8位ID>` 绑定会话，`/desktop send <内容>` 续聊，`/desktop search <关键词>` 全文检索。")
+                msg = "\n".join(lines)
+            await asyncio.get_running_loop().run_in_executor(None, lambda: send_reply_sdk(message_id, msg))
+            return True, user_text
+
+        if sub_head == "search":
+            if not sub_tail:
+                await asyncio.get_running_loop().run_in_executor(
+                    None, lambda: send_reply_sdk(message_id, "用法：`/desktop search <关键词>` — 毫秒级检索桌面端历史会话标题与对话正文。")
+                )
+                return True, user_text
+            hits = await asyncio.get_running_loop().run_in_executor(
+                None, lambda: search_desktop_conversations(sub_tail, limit=8)
+            )
+            if not hits:
+                msg = f"🔍 桌面端历史会话中未检索到包含「`{sub_tail}`」的记录。"
+            else:
+                lines = [f"🔍 **桌面端会话全文检索「`{sub_tail}`」（命中 {len(hits)} 条）**：\n"]
+                for idx, h in enumerate(hits, 1):
+                    lines.append(f"{idx}. `{h['conv_id'][:8]}` [{h['role']}] {h['snippet']}")
+                lines.append("\n💡 发送 `/desktop bind <前8位ID>` 后即可 `/pull` 拉回该会话上下文。")
+                msg = "\n".join(lines)
+            await asyncio.get_running_loop().run_in_executor(None, lambda: send_reply_sdk(message_id, msg))
+            return True, user_text
+
+        if sub_head == "bind":
+            res_b = await asyncio.get_running_loop().run_in_executor(
+                None, lambda: bind_desktop_conversation(session_data, sub_tail)
+            )
+            if res_b.get("ok"):
+                await save_session_async(chat_id, session_data)
+                msg = (
+                    f"🔗 **已绑定 Antigravity 桌面端会话**：`{res_b['desktop_conv_id']}`\n\n"
+                    "• 发送 `/pull` 立即拉回其上下文\n"
+                    "• 发送 `/desktop notify on` 开启完成后自动推飞书\n"
+                    "• 发送 `/desktop send <指令>` 继续追加任务"
+                )
+            else:
+                msg = f"⚠️ 绑定失败：{res_b.get('reason') or '未找到会话'}"
+            await asyncio.get_running_loop().run_in_executor(None, lambda: send_reply_sdk(message_id, msg))
+            return True, user_text
+
+        if sub_head == "send":
+            if not sub_tail:
+                await asyncio.get_running_loop().run_in_executor(
+                    None, lambda: send_reply_sdk(message_id, "用法：`/desktop send <追加指令>` — 向关联的桌面端会话注入续聊指令。")
+                )
+                return True, user_text
+            res_s = await asyncio.get_running_loop().run_in_executor(
+                None, lambda: continue_desktop_conversation(chat_id, session_data, sub_tail)
+            )
+            await save_session_async(chat_id, session_data)
+            if res_s.get("ok"):
+                msg = (
+                    "🚀 **已向 Antigravity 桌面端发送续聊指令！**\n\n"
+                    f"• 通道：`{res_s.get('transport')}`\n"
+                    f"• 桌面端会话：`{res_s.get('desktop_conv_id') or '已写入接力文件'}`\n"
+                    f"• 追加内容：{sub_tail[:200]}"
+                )
+            else:
+                msg = f"⚠️ 发送失败：{res_s.get('reason') or '未知错误'}"
+            await asyncio.get_running_loop().run_in_executor(None, lambda: send_reply_sdk(message_id, msg))
+            return True, user_text
+
+        if sub_head == "tree":
+            tree = await asyncio.get_running_loop().run_in_executor(None, lambda: get_desktop_agent_tree(limit=30))
+            roots = tree.get("roots") or []
+            children_map = tree.get("children_map") or {}
+            if not roots:
+                msg = "🌳 当前未检测到 Antigravity 桌面端会话树。"
+            else:
+                lines = [
+                    f"🌳 **Antigravity 桌面端 Agent 会话树**（共 {tree['total_count']} 个，运行中 {tree['running_count']} 个）：\n"
+                ]
+                for r in roots[:10]:
+                    icon = "🟢" if r.get("run_state") == "RUN_STATE_RUNNING" else "⚪"
+                    lines.append(f"• {icon} `{r['id'][:8]}` {r['title'][:60]}")
+                    for ch in children_map.get(r["id"], [])[:5]:
+                        c_icon = "🟢" if ch.get("run_state") == "RUN_STATE_RUNNING" else "▫️"
+                        lines.append(f"  └─ {c_icon} `{ch['id'][:8]}` {ch['title'][:55]}")
+                msg = "\n".join(lines)
+            await asyncio.get_running_loop().run_in_executor(None, lambda: send_reply_sdk(message_id, msg))
+            return True, user_text
+
+        if sub_head == "cron":
+            scheds = await asyncio.get_running_loop().run_in_executor(None, list_desktop_native_schedules)
+            if not scheds:
+                msg = "⏱️ 未在桌面端目录检测到原生定时自动化任务（飞书侧定时任务请使用 `/cron` 查看）。"
+            else:
+                lines = [f"⏱️ **Antigravity 桌面端原生定时任务（共 {len(scheds)} 项）**：\n"]
+                for idx, sc in enumerate(scheds[:15], 1):
+                    st = "✅" if sc.get("enabled") else "⏸️"
+                    lines.append(f"{idx}. {st} **{sc['name']}** (`{sc.get('cron') or '-'}`) — {sc.get('prompt') or ''}")
+                msg = "\n".join(lines)
+            await asyncio.get_running_loop().run_in_executor(None, lambda: send_reply_sdk(message_id, msg))
+            return True, user_text
+
+        if sub in ("notify on", "notify true", "notify 1"):
+            session_data["desktop_notify"] = True
+            await save_session_async(chat_id, session_data)
+            await asyncio.get_running_loop().run_in_executor(
+                None, lambda: send_reply_sdk(message_id, "✅ 已开启「桌面端任务完成自动推飞书」：关联的桌面端会话完成后将自动推送摘要卡片。")
+            )
+            return True, user_text
+
+        if sub in ("notify off", "notify false", "notify 0"):
+            session_data["desktop_notify"] = False
+            await save_session_async(chat_id, session_data)
+            await asyncio.get_running_loop().run_in_executor(
+                None, lambda: send_reply_sdk(message_id, "⏸️ 已关闭「桌面端任务完成自动推飞书」。")
+            )
             return True, user_text
 
         if sub in ("auto on", "auto true", "auto 1"):

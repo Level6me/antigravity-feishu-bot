@@ -103,12 +103,52 @@ def resolve_desktop_ls_credentials() -> Tuple[str, str]:
     return addr, csrf
 
 
+def probe_desktop_ls_health(timeout: float = 0.35) -> Dict[str, Any]:
+    """Quick loopback TCP reachability check for Antigravity Desktop LS."""
+    import socket
+
+    addr, csrf = resolve_desktop_ls_credentials()
+    sidecar_active = bool(os.environ.get("ANTIGRAVITY_EXECUTABLE_DATA_DIR", "").strip())
+    result: Dict[str, Any] = {
+        "online": False,
+        "ls_address": addr,
+        "has_csrf": bool(csrf),
+        "sidecar_active": sidecar_active,
+    }
+    if not addr:
+        return result
+
+    clean = re.sub(r"^https?://", "", addr).split("/", 1)[0].strip()
+    host, _, port_s = clean.rpartition(":")
+    if not port_s.isdigit():
+        return result
+    host = host.strip("[]") or "127.0.0.1"
+    port = int(port_s)
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            result["online"] = True
+    except Exception:
+        result["online"] = False
+    return result
+
+
 def find_agentapi_bin() -> Optional[str]:
     """Locate `agentapi` CLI injected into Antigravity Desktop Sidecars."""
     explicit = os.environ.get("ANTIGRAVITY_AGENTAPI_BIN", "").strip()
     if explicit and os.path.exists(explicit):
         return explicit
-    return shutil.which("agentapi")
+    found = shutil.which("agentapi")
+    if found:
+        return found
+    if sys.platform == "darwin":
+        home = os.path.expanduser("~")
+        for cand in (
+            "/Applications/Antigravity.app/Contents/Resources/app/bin/agentapi",
+            os.path.join(home, "Applications/Antigravity.app/Contents/Resources/app/bin/agentapi"),
+        ):
+            if os.path.exists(cand):
+                return cand
+    return None
 
 
 def _load_json_safe(path: str) -> Optional[Any]:
@@ -292,10 +332,14 @@ def get_desktop_transcript_path(conv_id: str) -> str:
     )
 
 
-def _call_conversation_service(method: str, payload: Dict[str, Any], *, timeout: float = 8.0) -> Optional[Dict[str, Any]]:
-    addr, csrf = resolve_desktop_ls_credentials()
-    if not addr or not csrf:
-        return None
+def _post_conversation_service(
+    addr: str,
+    csrf: str,
+    method: str,
+    data: bytes,
+    *,
+    timeout: float = 8.0,
+) -> Tuple[Optional[Dict[str, Any]], Optional[Exception]]:
     if addr.startswith(("http://", "https://")):
         urls = [f"{addr.rstrip('/')}/product.v1.ConversationService/{method}"]
     else:
@@ -303,7 +347,6 @@ def _call_conversation_service(method: str, payload: Dict[str, Any], *, timeout:
             f"http://{addr}/product.v1.ConversationService/{method}",
             f"https://{addr}/product.v1.ConversationService/{method}",
         ]
-    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     last_exc: Optional[Exception] = None
     for url in urls:
         req = urllib.request.Request(
@@ -328,10 +371,47 @@ def _call_conversation_service(method: str, payload: Dict[str, Any], *, timeout:
             with resp_ctx as resp:
                 raw = resp.read().decode("utf-8", errors="ignore")
             parsed = json.loads(raw) if raw else {}
-            return parsed if isinstance(parsed, dict) else {}
+            return (parsed if isinstance(parsed, dict) else {}), None
         except Exception as exc:
             last_exc = exc
             continue
+    return None, last_exc
+
+
+def _call_conversation_service(method: str, payload: Dict[str, Any], *, timeout: float = 8.0) -> Optional[Dict[str, Any]]:
+    addr, csrf = resolve_desktop_ls_credentials()
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    last_exc: Optional[Exception] = None
+
+    if addr and csrf:
+        res, last_exc = _post_conversation_service(addr, csrf, method, data, timeout=timeout)
+        if res is not None:
+            return res
+
+    # Fallback when persisted runtime port became stale after Desktop restart (no explicit env override)
+    has_explicit_env = bool(
+        os.environ.get("FEISHU_DESKTOP_LS_ADDRESS", "").strip()
+        or os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    )
+    if not has_explicit_env and config.is_desktop_flavor():
+        try:
+            from utils.quota import _get_csrf_tokens, discover_lsp_candidates
+            live_tokens = _get_csrf_tokens()
+            if csrf and csrf not in live_tokens:
+                live_tokens.append(csrf)
+            for cand in discover_lsp_candidates()[:5]:
+                c_addr = f"127.0.0.1:{cand['port']}"
+                if addr and c_addr == re.sub(r"^https?://", "", addr).split("/", 1)[0].strip():
+                    continue
+                for tok in live_tokens[:2]:
+                    res, exc = _post_conversation_service(c_addr, tok, method, data, timeout=min(timeout, 3.0))
+                    if res is not None:
+                        persist_desktop_ls_runtime(c_addr, tok)
+                        return res
+                    last_exc = exc
+        except Exception:
+            pass
+
     if last_exc is not None:
         log.warning(f"[DesktopBridge] ConversationService/{method} failed: {last_exc}")
     return None
@@ -624,3 +704,341 @@ def pull_from_desktop(
         "summary_preview": preview,
         "handoff_context": handoff_context,
     }
+
+
+def _extract_desktop_conv_preview(conv_id: str) -> Tuple[str, float]:
+    """Return (short_preview, mtime) from a local desktop brain transcript."""
+    tp = get_desktop_transcript_path(conv_id)
+    if not os.path.isfile(tp):
+        bdir = os.path.join(config.get_antigravity_desktop_home(), "brain", conv_id)
+        return ("", os.path.getmtime(bdir) if os.path.isdir(bdir) else 0.0)
+    mt = os.path.getmtime(tp)
+    turns = _read_recent_transcript_turns(tp, max_turns=2)
+    if turns:
+        last_txt = turns[-1].get("text") or ""
+        return (last_txt[:120], mt)
+    return ("", mt)
+
+
+def list_desktop_conversations(
+    *,
+    project_id: str = "",
+    limit: int = 15,
+    include_children: bool = False,
+) -> List[Dict[str, Any]]:
+    """List Antigravity Desktop conversations via ConversationService with local brain/ fallback."""
+    payload: Dict[str, Any] = {"pageSize": max(1, min(limit, 50)), "includeArchived": False}
+    if project_id:
+        payload["projectId"] = project_id
+    if not include_children:
+        payload["parentConversationId"] = ""
+
+    cs_res = _call_conversation_service("ListConversations", payload, timeout=4.0)
+    results: List[Dict[str, Any]] = []
+    seen_ids = set()
+
+    if isinstance(cs_res, dict) and isinstance(cs_res.get("conversations"), list):
+        for conv in cs_res["conversations"]:
+            if not isinstance(conv, dict):
+                continue
+            cid = str(conv.get("id") or "").strip()
+            if not cid or cid in seen_ids:
+                continue
+            seen_ids.add(cid)
+            ann = conv.get("annotations") if isinstance(conv.get("annotations"), dict) else {}
+            meta = conv.get("metadata") if isinstance(conv.get("metadata"), dict) else {}
+            state = conv.get("state") if isinstance(conv.get("state"), dict) else {}
+            title = str(ann.get("title") or state.get("summary") or "").strip()
+            results.append({
+                "id": cid,
+                "title": title[:100] or "(未命名会话)",
+                "run_state": str(state.get("runState") or "RUN_STATE_IDLE"),
+                "update_time": str(state.get("updateTime") or meta.get("createTime") or ""),
+                "parent_id": str(meta.get("parentConversationId") or "").strip(),
+                "root_id": str(meta.get("rootConversationId") or "").strip(),
+                "project_id": str(meta.get("projectId") or "").strip(),
+                "tags": list(ann.get("tags") or meta.get("tags") or []),
+                "source": "conversation_service",
+            })
+
+    if not results:
+        snaps = _snapshot_desktop_brain_mtimes()
+        for cid, mt in sorted(snaps.items(), key=lambda x: x[1], reverse=True)[:limit]:
+            if cid in seen_ids:
+                continue
+            seen_ids.add(cid)
+            preview, _ = _extract_desktop_conv_preview(cid)
+            results.append({
+                "id": cid,
+                "title": preview[:100] or f"本地会话 {cid[:8]}",
+                "run_state": "UNKNOWN",
+                "update_time": time.strftime("%Y-%m-%d %H:%M", time.localtime(mt)) if mt > 0 else "",
+                "parent_id": "",
+                "root_id": "",
+                "project_id": "",
+                "tags": [],
+                "source": "local_brain",
+            })
+    return results[:limit]
+
+
+def bind_desktop_conversation(session_data: Dict[str, Any], conv_id_or_prefix: str) -> Dict[str, Any]:
+    """Bind an existing Desktop conversation (exact ID or unique prefix) to current Feishu session."""
+    target = (conv_id_or_prefix or "").strip()
+    if not target:
+        return {"ok": False, "reason": "请提供桌面端会话 ID（或前 6~8 位前缀）"}
+
+    resolved = ""
+    convs = list_desktop_conversations(limit=50, include_children=True)
+    exact = [c["id"] for c in convs if c["id"].lower() == target.lower()]
+    if exact:
+        resolved = exact[0]
+    else:
+        pref = [c["id"] for c in convs if c["id"].lower().startswith(target.lower())]
+        if len(pref) == 1:
+            resolved = pref[0]
+        elif len(pref) > 1:
+            return {"ok": False, "reason": f"前缀 `{target}` 匹配到 {len(pref)} 个会话，请提供更长前缀"}
+        elif _UUID_RE.fullmatch(target):
+            resolved = target
+
+    if not resolved:
+        return {"ok": False, "reason": f"未在桌面端找到会话 `{target}`"}
+
+    tp = get_desktop_transcript_path(resolved)
+    cur_size = os.path.getsize(tp) if os.path.isfile(tp) else 0
+    link = session_data.get("desktop_handoff") if isinstance(session_data.get("desktop_handoff"), dict) else {}
+    link.update({
+        "desktop_conv_id": resolved,
+        "last_pulled_ts": time.time(),
+        "last_pulled_offset": cur_size,
+        "last_pulled_path": tp,
+        "last_notified_offset": cur_size,
+        "transport": "bound",
+    })
+    session_data["desktop_handoff"] = link
+    return {"ok": True, "desktop_conv_id": resolved, "transcript_exists": os.path.isfile(tp)}
+
+
+def continue_desktop_conversation(
+    chat_id: str,
+    session_data: Dict[str, Any],
+    prompt_text: str,
+) -> Dict[str, Any]:
+    """Continue working in the linked Desktop conversation (or inject linked follow-up)."""
+    text = (prompt_text or "").strip()
+    if not text:
+        return {"ok": False, "reason": "追加内容不能为空"}
+
+    link = session_data.get("desktop_handoff") if isinstance(session_data.get("desktop_handoff"), dict) else {}
+    desktop_conv_id = str(link.get("desktop_conv_id") or "").strip()
+
+    # Try direct follow-up message RPC if Desktop LS exposes SendMessage/SubmitPrompt
+    if desktop_conv_id:
+        for rpc_name in ("SendMessage", "SubmitPrompt"):
+            rpc_res = _call_conversation_service(
+                rpc_name,
+                {"conversationId": desktop_conv_id, "prompt": [{"text": text}]},
+                timeout=4.0,
+            )
+            if isinstance(rpc_res, dict) and not rpc_res.get("code"):
+                return {
+                    "ok": True,
+                    "transport": f"conversation_service:{rpc_name}",
+                    "desktop_conv_id": desktop_conv_id,
+                }
+
+    # Seamless fallback: create a linked continuation conversation referencing prior desktop_conv_id
+    prefix = f"[续接桌面端会话 `{desktop_conv_id}`]\n" if desktop_conv_id else ""
+    return handoff_to_desktop(chat_id, session_data, extra_instruction=f"{prefix}{text}")
+
+
+def search_desktop_conversations(query: str, *, limit: int = 8) -> List[Dict[str, Any]]:
+    """Fast full-text search across Antigravity Desktop conversation titles and transcripts."""
+    q = (query or "").strip()
+    if not q:
+        return []
+    q_low = q.lower()
+    hits: List[Dict[str, Any]] = []
+    seen_cids = set()
+
+    # 1. Check live ConversationService titles/summaries first
+    for conv in list_desktop_conversations(limit=50, include_children=True):
+        title = str(conv.get("title") or "")
+        if q_low in title.lower():
+            seen_cids.add(conv["id"])
+            hits.append({
+                "conv_id": conv["id"],
+                "title": title[:80],
+                "role": "title",
+                "snippet": title[:180],
+                "mtime": time.time(),
+            })
+
+    # 2. Fast filesystem scan over desktop brain transcripts (most recent first)
+    snaps = _snapshot_desktop_brain_mtimes()
+    for cid, mt in sorted(snaps.items(), key=lambda x: x[1], reverse=True)[:80]:
+        if len(hits) >= limit:
+            break
+        if cid in seen_cids:
+            continue
+        tp = get_desktop_transcript_path(cid)
+        if not os.path.isfile(tp):
+            continue
+        try:
+            fsize = os.path.getsize(tp)
+            read_start = max(0, fsize - 512 * 1024)
+            with open(tp, "rb") as bf:
+                if read_start > 0:
+                    bf.seek(read_start)
+                raw_text = bf.read().decode("utf-8", errors="ignore")
+            if q_low not in raw_text.lower():
+                continue
+            for raw_line in reversed(raw_text.splitlines()):
+                if q_low not in raw_line.lower():
+                    continue
+                try:
+                    obj = json.loads(raw_line)
+                except Exception:
+                    continue
+                ev_type = str(obj.get("type") or "").upper()
+                if ev_type not in ("USER_INPUT", "PLANNER_RESPONSE", "FINAL_RESPONSE"):
+                    continue
+                content = str(obj.get("content") or obj.get("text") or "").strip()
+                pos = content.lower().find(q_low)
+                if pos < 0:
+                    continue
+                s_idx = max(0, pos - 40)
+                e_idx = min(len(content), pos + len(q) + 100)
+                snippet = re.sub(r"\s+", " ", content[s_idx:e_idx]).strip()
+                if s_idx > 0:
+                    snippet = "…" + snippet
+                if e_idx < len(content):
+                    snippet = snippet + "…"
+                seen_cids.add(cid)
+                hits.append({
+                    "conv_id": cid,
+                    "title": f"会话 {cid[:8]}",
+                    "role": "用户" if ev_type == "USER_INPUT" else "AI",
+                    "snippet": snippet,
+                    "mtime": mt,
+                })
+                break
+        except Exception:
+            continue
+
+    return hits[:limit]
+
+
+def get_desktop_agent_tree(*, limit: int = 30) -> Dict[str, Any]:
+    """Return parent-child Desktop conversation tree and live run-state summary."""
+    convs = list_desktop_conversations(limit=limit, include_children=True)
+    by_id = {c["id"]: c for c in convs}
+    children_map: Dict[str, List[Dict[str, Any]]] = {}
+    roots: List[Dict[str, Any]] = []
+
+    for c in convs:
+        pid = c.get("parent_id") or ""
+        if pid and pid in by_id:
+            children_map.setdefault(pid, []).append(c)
+        else:
+            roots.append(c)
+
+    running_cnt = sum(1 for c in convs if c.get("run_state") == "RUN_STATE_RUNNING")
+    return {
+        "roots": roots,
+        "children_map": children_map,
+        "total_count": len(convs),
+        "running_count": running_cnt,
+    }
+
+
+def poll_desktop_completion_update(chat_id: str, session_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Detect finished Desktop turns for auto-push notification back to Feishu."""
+    if not isinstance(session_data, dict):
+        return None
+    if not (session_data.get("desktop_notify") or session_data.get("desktop_auto_pull")):
+        return None
+    link = session_data.get("desktop_handoff")
+    if not isinstance(link, dict):
+        return None
+    desktop_conv_id = str(link.get("desktop_conv_id") or "").strip()
+    if not desktop_conv_id:
+        return None
+
+    tp = get_desktop_transcript_path(desktop_conv_id)
+    tp_exists = os.path.isfile(tp)
+    tp_size = os.path.getsize(tp) if tp_exists else 0
+    prev_notified = int(link.get("last_notified_offset") or link.get("last_pulled_offset") or 0)
+    prev_state = str(link.get("last_run_state") or "")
+
+    cs_info = _call_conversation_service("GetConversation", {"conversationId": desktop_conv_id}, timeout=3.0)
+    cs_state = cs_info.get("state") if isinstance(cs_info, dict) and isinstance(cs_info.get("state"), dict) else {}
+    cur_state = str(cs_state.get("runState") or "")
+    cs_summary = str(cs_state.get("summary") or "").strip()
+    link["last_run_state"] = cur_state
+
+    # Still actively running -> wait until idle before notifying
+    if cur_state == "RUN_STATE_RUNNING":
+        return None
+
+    transitioned_to_idle = (prev_state == "RUN_STATE_RUNNING" and cur_state == "RUN_STATE_IDLE")
+    has_new_bytes = tp_exists and tp_size > prev_notified
+    if not transitioned_to_idle and not has_new_bytes:
+        return None
+
+    meta = _read_recent_transcript_turns(tp, max_turns=4, since_offset=prev_notified, return_meta=True)
+    turns = meta["turns"]
+    assistant_turns = [t for t in turns if t.get("role") == "assistant"]
+    if not assistant_turns and not (transitioned_to_idle and cs_summary):
+        if tp_size > prev_notified:
+            link["last_notified_offset"] = int(meta.get("new_offset") or tp_size)
+        return None
+
+    link["last_notified_offset"] = int(meta.get("new_offset") or tp_size)
+    preview = assistant_turns[-1]["text"][:500] if assistant_turns else cs_summary[:500]
+    return {
+        "chat_id": chat_id,
+        "desktop_conv_id": desktop_conv_id,
+        "run_state": cur_state or "RUN_STATE_IDLE",
+        "turns_count": len(turns),
+        "summary_preview": preview,
+    }
+
+
+def list_desktop_native_schedules() -> List[Dict[str, Any]]:
+    """Best-effort discovery of Antigravity Desktop native scheduled tasks."""
+    desktop_home = config.get_antigravity_desktop_home()
+    cfg_dir = config.get_antigravity_config_dir()
+    candidates = [
+        os.path.join(desktop_home, "schedules.json"),
+        os.path.join(desktop_home, "sidecar_data", "schedules.json"),
+        os.path.join(desktop_home, "sidecar_data", "schedule", "schedules.json"),
+        os.path.join(cfg_dir, "schedules.json"),
+    ]
+    tasks: List[Dict[str, Any]] = []
+    seen = set()
+    for p in candidates:
+        data = _load_json_safe(p)
+        if not data:
+            continue
+        raw_items = data.get("schedules") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        if not isinstance(raw_items, list):
+            continue
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            tid = str(item.get("id") or item.get("name") or "").strip()
+            key = (tid, str(item.get("cron") or item.get("cronExpression") or ""))
+            if key in seen:
+                continue
+            seen.add(key)
+            tasks.append({
+                "id": tid or "unnamed",
+                "name": str(item.get("name") or item.get("title") or tid or "桌面定时任务"),
+                "cron": str(item.get("cron") or item.get("cronExpression") or item.get("schedule") or ""),
+                "enabled": bool(item.get("enabled", True)),
+                "prompt": str(item.get("prompt") or "")[:140],
+                "source": p,
+            })
+    return tasks

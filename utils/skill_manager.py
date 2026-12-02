@@ -145,14 +145,20 @@ def _candidate_skill_roots(
                 roots.append(("workspace", extra_d))
 
     # Global user skill roots
-    cfg_dir = os.path.join(home, ".gemini", "config")
+    cfg_dir = config.get_antigravity_config_dir()
     roots.append(("global", os.path.join(cfg_dir, "skills")))
     for extra_g in _expand_skills_json_entries(os.path.join(cfg_dir, "skills.json"), cfg_dir):
         roots.append(("global", extra_g))
+    if config.is_desktop_flavor():
+        desktop_home = config.get_antigravity_desktop_home()
+        roots.append(("global", os.path.join(desktop_home, "skills")))
     roots.append(("global", os.path.join(agy_home, "skills")))
     roots.append(("global", os.path.join(home, ".gemini", "skills")))
 
-    # Built-in skills bundled with Antigravity CLI
+    # Built-in skills bundled with Antigravity Desktop / CLI
+    if config.is_desktop_flavor():
+        desktop_home = config.get_antigravity_desktop_home()
+        roots.append(("builtin", os.path.join(desktop_home, "builtin", "skills")))
     roots.append(("builtin", os.path.join(agy_home, "builtin", "skills")))
     return roots
 
@@ -377,8 +383,13 @@ def create_custom_skill(
         base_root = os.path.join(os.path.abspath(workspace_dir), ".agents", "skills")
         scope_label = "当前工作区 (`.agents/skills`)"
     else:
-        base_root = global_skills_root or os.path.join(config.get_antigravity_home(), "skills")
-        scope_label = "全局技能库"
+        default_global_root = (
+            os.path.join(config.get_antigravity_config_dir(), "skills")
+            if config.is_desktop_flavor()
+            else os.path.join(config.get_antigravity_home(), "skills")
+        )
+        base_root = global_skills_root or default_global_root
+        scope_label = "全局共享技能库 (`~/.gemini/config/skills`)" if config.is_desktop_flavor() and not global_skills_root else "全局技能库"
 
     skill_dir = os.path.join(base_root, clean_name)
     skill_md_path = os.path.join(skill_dir, "SKILL.md")
@@ -489,8 +500,13 @@ async def install_skill_from_source(
         dest_root = os.path.join(os.path.abspath(workspace_dir), ".agents", "skills")
         scope_label = "当前工作区 (`.agents/skills`)"
     else:
-        dest_root = global_skills_root or os.path.join(config.get_antigravity_home(), "skills")
-        scope_label = "全局技能库"
+        default_global_root = (
+            os.path.join(config.get_antigravity_config_dir(), "skills")
+            if config.is_desktop_flavor()
+            else os.path.join(config.get_antigravity_home(), "skills")
+        )
+        dest_root = global_skills_root or default_global_root
+        scope_label = "全局共享技能库 (`~/.gemini/config/skills`)" if config.is_desktop_flavor() and not global_skills_root else "全局技能库"
 
     expanded_local = os.path.abspath(os.path.expanduser(clean_src))
     if os.path.isdir(expanded_local):

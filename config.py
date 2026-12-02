@@ -239,6 +239,16 @@ def recover_full_tool_call(
     return None
 
 
+def is_desktop_flavor() -> bool:
+    """Return True when running as Antigravity Desktop Bot (Sidecar or FEISHU_BOT_FLAVOR=desktop)."""
+    raw = os.getenv("FEISHU_BOT_FLAVOR")
+    if raw is not None and raw.strip():
+        return raw.strip().lower() == "desktop"
+    if os.getenv("ANTIGRAVITY_EXECUTABLE_DATA_DIR", "").strip():
+        return True
+    return BOT_FLAVOR == "desktop"
+
+
 def get_antigravity_desktop_home() -> str:
     """Return the Antigravity 2.0 Desktop App data root (default: ~/.gemini/antigravity)."""
     raw = os.getenv("ANTIGRAVITY_DESKTOP_HOME", "").strip()
@@ -255,26 +265,91 @@ def get_antigravity_config_dir() -> str:
     return os.path.expanduser("~/.gemini/config")
 
 
+def get_antigravity_homes_ordered() -> list[str]:
+    """Return ordered deduplicated Antigravity data roots.
+    - CLI flavor (default): [get_antigravity_home()] (100% unchanged CLI isolation).
+    - Desktop flavor: [desktop_home, cli_home] (or explicit ANTIGRAVITY_HOME first if set).
+    """
+    cli_home = get_antigravity_home()
+    if not is_desktop_flavor():
+        return [cli_home]
+
+    desktop_home = get_antigravity_desktop_home()
+    explicit_env = os.getenv("ANTIGRAVITY_HOME", "").strip()
+    ordered = [cli_home, desktop_home] if explicit_env else [desktop_home, cli_home]
+    deduped: list[str] = []
+    seen = set()
+    for p in ordered:
+        norm = os.path.normpath(os.path.abspath(os.path.expanduser(p)))
+        if norm not in seen:
+            seen.add(norm)
+            deduped.append(norm)
+    return deduped
+
+
+def get_oauth_token_paths() -> list[str]:
+    """Return ordered candidate OAuth token file paths."""
+    candidates = [os.path.join(h, "antigravity-oauth-token") for h in get_antigravity_homes_ordered()]
+    if is_desktop_flavor():
+        candidates.append(os.path.join(get_antigravity_config_dir(), "antigravity-oauth-token"))
+    deduped: list[str] = []
+    seen = set()
+    for p in candidates:
+        norm = os.path.normpath(p)
+        if norm not in seen:
+            seen.add(norm)
+            deduped.append(norm)
+    return deduped
+
+
 def get_oauth_token_path() -> str:
+    if is_desktop_flavor():
+        paths = get_oauth_token_paths()
+        for p in paths:
+            if os.path.isfile(p):
+                return p
+        return paths[0]
     return os.path.join(get_antigravity_home(), "antigravity-oauth-token")
 
 
+def get_global_memory_paths() -> list[str]:
+    """Return ordered candidate global_memory.json file paths."""
+    return [os.path.join(h, "global_memory.json") for h in get_antigravity_homes_ordered()]
+
+
 def get_global_memory_path() -> str:
+    if is_desktop_flavor():
+        paths = get_global_memory_paths()
+        for p in paths:
+            if os.path.isfile(p):
+                return p
+        return paths[0]
     return os.path.join(get_antigravity_home(), "global_memory.json")
 
 
-def find_antigravity_bin() -> Optional[str]:
+def is_gui_launcher_binary(bin_path: Optional[str]) -> bool:
+    """Return True if bin_path points to macOS Antigravity.app GUI launcher rather than `agy` CLI."""
+    if not bin_path:
+        return False
+    norm = os.path.normpath(str(bin_path)).replace("\\", "/").lower()
+    base = os.path.basename(norm)
+    if "antigravity.app/" in norm and base != "agy":
+        return True
+    return False
+
+
+def find_antigravity_bin(*, cli_only: bool = False) -> Optional[str]:
     # Explicit override first
     explicit = (settings.antigravity_bin or "").strip()
     if explicit:
         path = os.path.abspath(os.path.expanduser(explicit))
-        if os.path.exists(path):
+        if os.path.exists(path) and (not cli_only or not is_gui_launcher_binary(path)):
             return path
 
-    # Try finding in PATH
+    # Try finding in PATH (always prefer `agy` over `antigravity`)
     for name in ["agy", "antigravity"]:
         path = shutil.which(name)
-        if path:
+        if path and (not cli_only or not is_gui_launcher_binary(path)):
             return path
 
     # Try checking relative to the current python executable
@@ -283,32 +358,40 @@ def find_antigravity_bin() -> Optional[str]:
         bin_dir = os.path.dirname(sys.executable)
         for name in ["agy", "antigravity"]:
             c = os.path.join(bin_dir, name)
-            if os.path.exists(c):
+            if os.path.exists(c) and (not cli_only or not is_gui_launcher_binary(c)):
                 return c
 
     # Try common locations (Linux + macOS Homebrew / Antigravity.app)
     home = os.path.expanduser("~")
     candidates = [
         os.path.join(home, ".local/bin/agy"),
-        os.path.join(home, ".local/bin/antigravity"),
         os.path.join(home, ".npm-global/bin/agy"),
         "/opt/homebrew/bin/agy",
-        "/opt/homebrew/bin/antigravity",
         "/usr/local/bin/agy",
-        "/usr/local/bin/antigravity",
         "/root/.local/bin/agy",
+        os.path.join(home, ".local/bin/antigravity"),
+        "/opt/homebrew/bin/antigravity",
+        "/usr/local/bin/antigravity",
         "/root/.local/bin/antigravity",
     ]
     if sys.platform == "darwin":
         candidates.extend([
             "/Applications/Antigravity.app/Contents/Resources/app/bin/agy",
-            "/Applications/Antigravity.app/Contents/Resources/app/bin/antigravity",
             os.path.join(home, "Applications/Antigravity.app/Contents/Resources/app/bin/agy"),
         ])
+        if not cli_only:
+            candidates.append("/Applications/Antigravity.app/Contents/Resources/app/bin/antigravity")
     for c in candidates:
-        if os.path.exists(c):
+        if os.path.exists(c) and (not cli_only or not is_gui_launcher_binary(c)):
             return c
     return None
+
+
+def find_antigravity_cli_bin() -> Optional[str]:
+    """Locate `agy` CLI executable while excluding macOS Electron GUI launchers."""
+    if ANTIGRAVITY_BIN and os.path.exists(ANTIGRAVITY_BIN) and not is_gui_launcher_binary(ANTIGRAVITY_BIN):
+        return ANTIGRAVITY_BIN
+    return find_antigravity_bin(cli_only=True)
 
 
 ANTIGRAVITY_BIN = find_antigravity_bin()

@@ -23,7 +23,13 @@ import time
 from typing import Optional
 import urllib.request
 
-from config import get_antigravity_home, get_oauth_token_path
+from config import (
+    get_antigravity_home,
+    get_antigravity_homes_ordered,
+    get_oauth_token_path,
+    get_oauth_token_paths,
+    is_desktop_flavor,
+)
 from logger import log
 
 _CACHE_LOCK = threading.RLock()
@@ -33,6 +39,14 @@ _AGY_VERSION_CACHE = None
 _LSP_FAST_HINT = {"port": None, "scheme": "https", "csrf": None, "ts": 0.0}
 _QUOTA_RESULT_CACHE = {"ts": 0.0, "data": None}
 _QUOTA_RESULT_CACHE_TTL = 20.0
+_LSP_ACCOUNT_EMAIL_CACHE = {"email": "", "ts": 0.0}
+_CSRF_ARG_RE = re.compile(r"--csrf[_-]token(?:=|\s+)([^\s]+)")
+
+
+def get_cached_lsp_account_email() -> str:
+    """Return account email cached from Desktop/Local LS GetUserStatus if available."""
+    with _CACHE_LOCK:
+        return str(_LSP_ACCOUNT_EMAIL_CACHE.get("email") or "")
 
 
 def get_agy_version() -> str:
@@ -42,12 +56,13 @@ def get_agy_version() -> str:
         return _AGY_VERSION_CACHE
 
     try:
-        from config import ANTIGRAVITY_BIN
-        bin_path = ANTIGRAVITY_BIN or "agy"
-        out = subprocess.check_output([bin_path, "--version"], text=True, timeout=2).strip()
-        if out:
-            _AGY_VERSION_CACHE = out
-            return _AGY_VERSION_CACHE
+        from config import find_antigravity_cli_bin
+        bin_path = find_antigravity_cli_bin()
+        if bin_path:
+            out = subprocess.check_output([bin_path, "--version"], text=True, timeout=2).strip()
+            if out:
+                _AGY_VERSION_CACHE = out
+                return _AGY_VERSION_CACHE
     except Exception:
         pass
 
@@ -62,26 +77,28 @@ def get_agy_version() -> str:
     return _AGY_VERSION_CACHE
 
 
-def _get_csrf_token() -> Optional[str]:
-    """Retrieve CSRF token for the local language server if available."""
-    # 1. Environment variable (including preserved Sidecar Desktop token)
-    csrf = (
-        os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
-        or os.environ.get("FEISHU_DESKTOP_CSRF_TOKEN", "").strip()
-    )
-    if csrf:
-        return csrf
+def _get_csrf_tokens() -> list[str]:
+    """Collect deduplicated candidate CSRF tokens from env, Desktop LS runtime, and running LS processes."""
+    tokens: list[str] = []
+
+    def _add(val: Optional[str]) -> None:
+        clean = (val or "").strip()
+        if clean and clean not in tokens:
+            tokens.append(clean)
+
+    # 1. Environment variables (including preserved Sidecar Desktop token)
+    _add(os.environ.get("ANTIGRAVITY_CSRF_TOKEN", ""))
+    _add(os.environ.get("FEISHU_DESKTOP_CSRF_TOKEN", ""))
 
     # 1b. Persisted Sidecar Desktop LS runtime metadata file (when running outside Sidecar process)
     try:
         from utils.desktop_bridge import resolve_desktop_ls_credentials
         _, rt_csrf = resolve_desktop_ls_credentials()
-        if rt_csrf:
-            return rt_csrf
+        _add(rt_csrf)
     except Exception:
         pass
 
-    # 2. Inspect /proc/<pid>/environ for running agy process
+    # 2. Inspect /proc/<pid> for running agy / language_server process
     if os.path.isdir("/proc"):
         try:
             for pid_dir in os.listdir("/proc"):
@@ -91,20 +108,26 @@ def _get_csrf_token() -> Optional[str]:
                     with open(f"/proc/{pid_dir}/cmdline", "rb") as f:
                         raw = f.read()
                     parts = [p.decode("utf-8", errors="ignore") for p in raw.split(b"\x00") if p]
-                    if parts and os.path.basename(parts[0]) in ("agy", "antigravity"):
-                        with open(f"/proc/{pid_dir}/environ", "rb") as ef:
-                            env_items = ef.read().split(b"\x00")
-                        for item in env_items:
-                            if item.startswith(b"ANTIGRAVITY_CSRF_TOKEN="):
-                                val = item.split(b"=", 1)[1].decode("utf-8", errors="ignore").strip()
-                                if val:
-                                    return val
+                    if not parts:
+                        continue
+                    exe = os.path.basename(parts[0]).lower()
+                    if not (exe in ("agy", "antigravity") or exe.startswith(("language_server", "antigrav"))):
+                        continue
+                    joined_cmd = " ".join(parts)
+                    m_arg = _CSRF_ARG_RE.search(joined_cmd)
+                    if m_arg:
+                        _add(m_arg.group(1))
+                    with open(f"/proc/{pid_dir}/environ", "rb") as ef:
+                        env_items = ef.read().split(b"\x00")
+                    for item in env_items:
+                        if item.startswith(b"ANTIGRAVITY_CSRF_TOKEN="):
+                            _add(item.split(b"=", 1)[1].decode("utf-8", errors="ignore"))
                 except Exception:
                     continue
         except Exception:
             pass
     else:
-        # macOS fallback: inspect agy/antigravity command environment via `ps eww`
+        # macOS fallback: inspect agy / antigravity / language_server env & CLI flags via `ps eww`
         try:
             out = subprocess.check_output(
                 ["ps", "eww", "-axo", "comm=,command="],
@@ -114,15 +137,24 @@ def _get_csrf_token() -> Optional[str]:
             )
             for line in out.splitlines():
                 low = line.lower()
-                if "agy" not in low and "antigravity" not in low:
+                if "agy" not in low and "antigravity" not in low and "language_server" not in low:
                     continue
-                m = re.search(r"ANTIGRAVITY_CSRF_TOKEN=([^\s]+)", line)
-                if m:
-                    return m.group(1).strip()
+                m_env = re.search(r"ANTIGRAVITY_CSRF_TOKEN=([^\s]+)", line)
+                if m_env:
+                    _add(m_env.group(1))
+                m_arg = _CSRF_ARG_RE.search(line)
+                if m_arg:
+                    _add(m_arg.group(1))
         except Exception:
             pass
 
-    return None
+    return tokens
+
+
+def _get_csrf_token() -> Optional[str]:
+    """Retrieve primary CSRF token for the local language server if available."""
+    toks = _get_csrf_tokens()
+    return toks[0] if toks else None
 
 
 def _ssl_context(insecure_allowed=True):
@@ -238,101 +270,252 @@ def _discover_lsof():
     return candidate_ports
 
 
+def _parse_addr_scheme_port(raw_addr: str) -> tuple[Optional[str], Optional[int]]:
+    addr = (raw_addr or "").strip()
+    if not addr:
+        return None, None
+    scheme = None
+    if addr.startswith("https://"):
+        scheme = "https"
+        addr = addr[len("https://"):]
+    elif addr.startswith("http://"):
+        scheme = "http"
+        addr = addr[len("http://"):]
+    addr = addr.split("/", 1)[0].strip()
+    parts = addr.rsplit(":", 1)
+    if len(parts) == 2 and parts[1].isdigit():
+        return scheme, int(parts[1])
+    return scheme, None
+
+
+def discover_lsp_candidates() -> list[dict]:
+    """Discover ordered candidate local LSP endpoints as dicts: {port, scheme, csrf, source}."""
+    candidates: list[dict] = []
+    seen_ports: set[int] = set()
+
+    def _add(port: Optional[int], scheme: Optional[str] = None, csrf: Optional[str] = None, source: str = "") -> None:
+        if port is None or port <= 0 or port in seen_ports:
+            return
+        seen_ports.add(port)
+        candidates.append({"port": port, "scheme": scheme, "csrf": (csrf or "").strip() or None, "source": source})
+
+    # 0. Cached healthy port first (fast path)
+    now = time.time()
+    with _CACHE_LOCK:
+        if _PORT_CACHE and now - _PORT_CACHE[0] < _PORT_CACHE_TTL and _PORT_CACHE[1]:
+            hint_scheme = _LSP_FAST_HINT.get("scheme") if _LSP_FAST_HINT.get("port") == _PORT_CACHE[1] else None
+            hint_csrf = _LSP_FAST_HINT.get("csrf") if _LSP_FAST_HINT.get("port") == _PORT_CACHE[1] else None
+            _add(_PORT_CACHE[1], scheme=hint_scheme, csrf=hint_csrf, source="cache")
+
+    # 1. Explicit env override or Sidecar Desktop LS address
+    env_addr = (
+        os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+        or os.environ.get("FEISHU_DESKTOP_LS_ADDRESS", "").strip()
+    )
+    env_csrf = (
+        os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+        or os.environ.get("FEISHU_DESKTOP_CSRF_TOKEN", "").strip()
+    )
+    if env_addr:
+        sch, prt = _parse_addr_scheme_port(env_addr)
+        _add(prt, scheme=sch or ("http" if is_desktop_flavor() else None), csrf=env_csrf, source="env_ls_address")
+
+    # 1b. Persisted Sidecar Desktop LS runtime metadata
+    try:
+        from utils.desktop_bridge import resolve_desktop_ls_credentials
+        rt_addr, rt_csrf = resolve_desktop_ls_credentials()
+        if rt_addr:
+            sch, prt = _parse_addr_scheme_port(rt_addr)
+            _add(prt, scheme=sch or "http", csrf=rt_csrf, source="desktop_runtime")
+    except Exception:
+        pass
+
+    env_port = os.environ.get("ANTIGRAVITY_LSP_PORT", "").strip()
+    if env_port.isdigit():
+        _add(int(env_port), csrf=env_csrf, source="env_lsp_port")
+
+    # 2. Heartbeat files across active Antigravity homes (Desktop + CLI when in desktop flavor)
+    for home_dir in get_antigravity_homes_ordered():
+        heartbeat = os.path.join(home_dir, "lsp_port")
+        if os.path.exists(heartbeat):
+            try:
+                with open(heartbeat, "r", encoding="utf-8") as f:
+                    p = f.read().strip()
+                if p.isdigit():
+                    _add(int(p), source="heartbeat")
+            except Exception as e:
+                log.warning(f"[quota] heartbeat read error ({heartbeat}): {e}")
+
+    # 3. Linux /proc scan (strictly filtered to agy/antigravity executables)
+    for p in sorted(_discover_linux_proc()):
+        _add(p, source="linux_proc")
+
+    # 4. lsof fallback (macOS/Linux — include ALL listening candidate ports, not just min(ports))
+    if not candidates or is_desktop_flavor() or not os.path.isdir("/proc"):
+        for p in sorted(_discover_lsof()):
+            _add(p, source="lsof")
+
+    return candidates
+
+
 def discover_lsp_port():
-    """Discover the local agy LSP port, cached for 5 minutes."""
+    """Discover the primary local agy LSP port, cached for 5 minutes."""
     global _PORT_CACHE
     now = time.time()
     with _CACHE_LOCK:
         if _PORT_CACHE and now - _PORT_CACHE[0] < _PORT_CACHE_TTL:
             return _PORT_CACHE[1]
 
-    port = None
-    # 1. explicit env override or LS address (including persisted Sidecar LS runtime metadata)
-    env_addr = (
-        os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
-        or os.environ.get("FEISHU_DESKTOP_LS_ADDRESS", "").strip()
-    )
-    if not env_addr:
-        try:
-            from utils.desktop_bridge import resolve_desktop_ls_credentials
-            env_addr, _ = resolve_desktop_ls_credentials()
-        except Exception:
-            env_addr = ""
-    if env_addr:
-        clean_addr = re.sub(r"^https?://", "", env_addr).strip()
-        parts = clean_addr.split(":")
-        if len(parts) == 2 and parts[1].isdigit():
-            port = int(parts[1])
-
-    if port is None:
-        env_port = os.environ.get("ANTIGRAVITY_LSP_PORT", "").strip()
-        if env_port.isdigit():
-            port = int(env_port)
-
-    # 2. heartbeat file written by agy-daemon (cross-platform)
-    if port is None:
-        heartbeat = os.path.join(get_antigravity_home(), "lsp_port")
-        if os.path.exists(heartbeat):
-            try:
-                with open(heartbeat, "r", encoding="utf-8") as f:
-                    p = f.read().strip()
-                if p.isdigit():
-                    port = int(p)
-            except Exception as e:
-                log.warning(f"[quota] heartbeat read error: {e}")
-
-    # 3. Linux /proc scan (strictly filtered to agy executable)
-    if port is None:
-        ports = _discover_linux_proc()
-        if ports:
-            port = min(ports)
-
-    # 4. lsof fallback (macOS/Linux)
-    if port is None:
-        ports = _discover_lsof()
-        if ports:
-            port = min(ports)
-
+    cands = discover_lsp_candidates()
+    port = cands[0]["port"] if cands else None
     with _CACHE_LOCK:
         _PORT_CACHE = (now, port)
     return port
 
 
-def _probe_lsp(port):
-    """Query the local LSP gRPC/Connect endpoint for the quota summary (with scheme & CSRF fast cache)."""
+def _normalize_quota_response(data) -> Optional[dict]:
+    """Normalize quota payload from CLI LSP, Desktop Connect LS, or GetUserStatus into standard groups schema."""
+    if not isinstance(data, dict):
+        return None
+
+    # Format 1: Standard `{"response": {"groups": [...]}}`
+    resp = data.get("response")
+    if isinstance(resp, dict) and isinstance(resp.get("groups"), list) and len(resp["groups"]) > 0:
+        return data
+
+    # Format 2: Unwrapped Connect JSON `{"groups": [...]}`
+    if isinstance(data.get("groups"), list) and len(data["groups"]) > 0:
+        return {"response": data}
+
+    # Format 3: Desktop/Codeium LS `GetUserStatus` -> `{"userStatus": {...}}`
+    user_status = data.get("userStatus")
+    if isinstance(user_status, dict):
+        email = str(user_status.get("email") or "").strip()
+        if email:
+            with _CACHE_LOCK:
+                _LSP_ACCOUNT_EMAIL_CACHE["email"] = email
+                _LSP_ACCOUNT_EMAIL_CACHE["ts"] = time.time()
+
+        cascade_cfg = user_status.get("cascadeModelConfigData")
+        configs = cascade_cfg.get("clientModelConfigs") if isinstance(cascade_cfg, dict) else None
+        if isinstance(configs, list) and configs:
+            grouped: dict[str, list[dict]] = {}
+            for cfg in configs:
+                if not isinstance(cfg, dict):
+                    continue
+                qinfo = cfg.get("quotaInfo")
+                if not isinstance(qinfo, dict) or "remainingFraction" not in qinfo:
+                    continue
+                label = str(cfg.get("label") or "").strip()
+                if not label:
+                    moa = cfg.get("modelOrAlias")
+                    if isinstance(moa, dict):
+                        label = str(moa.get("model") or moa.get("alias") or "").strip()
+                if not label:
+                    label = "Model"
+                low = label.lower()
+                if "argon" in low:
+                    gname = "Argon"
+                elif "gemini" in low:
+                    gname = "Gemini"
+                elif any(k in low for k in ("claude", "gpt", "opus", "sonnet", "o1", "o3", "o4")):
+                    gname = "Claude / 3P"
+                else:
+                    gname = "Antigravity"
+                try:
+                    rem = float(qinfo.get("remainingFraction", 0.0))
+                except Exception:
+                    continue
+                bucket = {
+                    "displayName": label,
+                    "remainingFraction": rem,
+                }
+                if qinfo.get("resetTime"):
+                    bucket["resetTime"] = str(qinfo["resetTime"])
+                grouped.setdefault(gname, []).append(bucket)
+
+            if grouped:
+                groups = [{"displayName": gn, "buckets": bs} for gn, bs in grouped.items()]
+                return {"response": {"groups": groups}}
+
+    return None
+
+
+def _probe_lsp(port, *, csrf_candidates: Optional[list[str]] = None, scheme_hint: Optional[str] = None):
+    """Query local CLI/Desktop LSP Connect endpoints for quota summary."""
     try:
         metadata_payload = b'{"metadata": {"ideName": "antigravity", "extensionName": "antigravity"}}'
-        headers = {"Content-Type": "application/json"}
         now = time.time()
-        csrf = _LSP_FAST_HINT["csrf"] if (_LSP_FAST_HINT.get("csrf") and now - _LSP_FAST_HINT.get("ts", 0) < 300) else None
-        if not csrf:
-            csrf = _get_csrf_token()
-        if csrf:
-            headers["x-codeium-csrf-token"] = csrf
+
+        tokens_to_try: list[Optional[str]] = []
+        if csrf_candidates:
+            for t in csrf_candidates:
+                if t and t not in tokens_to_try:
+                    tokens_to_try.append(t)
+        hint_csrf = _LSP_FAST_HINT["csrf"] if (_LSP_FAST_HINT.get("csrf") and now - _LSP_FAST_HINT.get("ts", 0) < 300) else None
+        if hint_csrf and hint_csrf not in tokens_to_try:
+            tokens_to_try.insert(0, hint_csrf)
+        if not tokens_to_try:
+            for t in _get_csrf_tokens():
+                if t not in tokens_to_try:
+                    tokens_to_try.append(t)
+        if not tokens_to_try:
+            tokens_to_try.append(None)
 
         local_ctx = ssl._create_unverified_context()
-        preferred = _LSP_FAST_HINT.get("scheme") if _LSP_FAST_HINT.get("port") == port else "https"
+        if scheme_hint in ("http", "https"):
+            preferred = scheme_hint
+        elif _LSP_FAST_HINT.get("port") == port and _LSP_FAST_HINT.get("scheme") in ("http", "https"):
+            preferred = _LSP_FAST_HINT["scheme"]
+        elif is_desktop_flavor():
+            preferred = "http"
+        else:
+            preferred = "https"
         schemes = (preferred, "http" if preferred == "https" else "https")
+
+        rpc_paths = (
+            "exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary",
+            "exa.language_server_pb.LanguageServerService/GetUserStatus",
+        )
+
         for scheme in schemes:
-            try:
-                url = f"{scheme}://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
-                req = urllib.request.Request(
-                    url,
-                    data=metadata_payload,
-                    headers=headers,
-                    method="POST",
-                )
-                ctx = local_ctx if scheme == "https" else None
-                with urllib.request.urlopen(req, context=ctx, timeout=3) as response:
-                    data = json.loads(response.read().decode())
-                    if "response" in data and "groups" in data["response"] and len(data["response"]["groups"]) > 0:
-                        _LSP_FAST_HINT["port"] = port
-                        _LSP_FAST_HINT["scheme"] = scheme
-                        _LSP_FAST_HINT["csrf"] = csrf
-                        _LSP_FAST_HINT["ts"] = now
-                        return data
-            except Exception:
-                continue
+            ctx = local_ctx if scheme == "https" else None
+            scheme_conn_refused = False
+            for csrf in tokens_to_try[:3]:
+                headers = {
+                    "Content-Type": "application/json",
+                    "Connect-Protocol-Version": "1",
+                }
+                if csrf:
+                    headers["x-codeium-csrf-token"] = csrf
+                    headers["x-antigravity-csrf-token"] = csrf
+
+                for rpc_path in rpc_paths:
+                    try:
+                        url = f"{scheme}://127.0.0.1:{port}/{rpc_path}"
+                        req = urllib.request.Request(
+                            url,
+                            data=metadata_payload,
+                            headers=headers,
+                            method="POST",
+                        )
+                        with urllib.request.urlopen(req, context=ctx, timeout=2.5) as response:
+                            raw_data = json.loads(response.read().decode())
+                            normalized = _normalize_quota_response(raw_data)
+                            if normalized:
+                                _LSP_FAST_HINT["port"] = port
+                                _LSP_FAST_HINT["scheme"] = scheme
+                                _LSP_FAST_HINT["csrf"] = csrf
+                                _LSP_FAST_HINT["ts"] = now
+                                return normalized
+                    except Exception as exc:
+                        err_s = str(exc).lower()
+                        if any(k in err_s for k in ("connection refused", "wrong version number", "eof occurred", "timed out")):
+                            scheme_conn_refused = True
+                            break
+                        continue
+                if scheme_conn_refused:
+                    break
     except Exception as e:
         log.warning(f"[quota] LSP probe on port {port} failed: {e}")
     return None
@@ -340,31 +523,40 @@ def _probe_lsp(port):
 
 def _fetch_remote_fallback():
     """Fallback: use the local OAuth token against the Google quota API."""
-    token_path = get_oauth_token_path()
-    if not os.path.exists(token_path):
-        return None
-    try:
-        with open(token_path, "r", encoding="utf-8") as f:
-            token_info = json.load(f)
-        access_token = token_info["token"]["access_token"]
-        log.info(f"[quota] remote fallback using token {str(access_token)[:6]}...")
-        url = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
-        user_agent = f"antigravity/cli/{get_agy_version()}"
-        req = urllib.request.Request(
-            url,
-            data=b'{"project":"high-battery-8d2jw"}',
-            headers={
-                "Authorization": f"Bearer {access_token}",
-                "Content-Type": "application/json",
-                "User-Agent": user_agent,
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(req, context=_ssl_context(insecure_allowed=False), timeout=8) as response:
-            api_data = json.loads(response.read().decode())
-            return {"response": api_data}
-    except Exception as e:
-        log.error(f"[quota] remote fallback failed: {e}")
+    desktop_mode = is_desktop_flavor()
+    token_paths = get_oauth_token_paths() if desktop_mode else [get_oauth_token_path()]
+    for token_path in token_paths:
+        if not token_path or not os.path.exists(token_path):
+            continue
+        try:
+            with open(token_path, "r", encoding="utf-8") as f:
+                token_info = json.load(f)
+            if not isinstance(token_info, dict):
+                continue
+            tok_obj = token_info.get("token") if isinstance(token_info.get("token"), dict) else token_info
+            access_token = str((tok_obj or {}).get("access_token") or "").strip()
+            if not access_token:
+                continue
+            log.info(f"[quota] remote fallback using token {access_token[:6]}... ({os.path.basename(os.path.dirname(token_path))})")
+            url = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
+            surface = "desktop" if desktop_mode else "cli"
+            user_agent = f"antigravity/{surface}/{get_agy_version()}"
+            req = urllib.request.Request(
+                url,
+                data=b'{"project":"high-battery-8d2jw"}',
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Content-Type": "application/json",
+                    "User-Agent": user_agent,
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, context=_ssl_context(insecure_allowed=False), timeout=8) as response:
+                api_data = json.loads(response.read().decode())
+                if isinstance(api_data, dict):
+                    return {"response": api_data}
+        except Exception as e:
+            log.error(f"[quota] remote fallback failed ({token_path}): {e}")
     return None
 
 
@@ -427,21 +619,42 @@ def fetch_quota(force_refresh: bool = False):
             return _QUOTA_RESULT_CACHE["data"]
 
     local_data = None
-    port = discover_lsp_port()
-    if port is not None:
-        local_data = _probe_lsp(port)
-        if local_data and "response" in local_data:
-            groups = local_data["response"].get("groups", [])
-            has_argon = any("argon" in g.get("displayName", "").lower() for g in groups if isinstance(g, dict))
-            # If local probe returned Gemini, 3P, and Argon groups, it is complete
-            if len(groups) >= 3 or (len(groups) >= 2 and has_argon):
-                with _CACHE_LOCK:
-                    _QUOTA_RESULT_CACHE["data"] = local_data
-                    _QUOTA_RESULT_CACHE["ts"] = time.time()
-                return local_data
-        else:
+    if force_refresh:
+        with _CACHE_LOCK:
+            _PORT_CACHE = None
+
+    candidates = discover_lsp_candidates()
+    all_csrf = _get_csrf_tokens()
+    matched_port = None
+    for cand in candidates[:8]:
+        port = cand["port"]
+        csrf_list = []
+        if cand.get("csrf"):
+            csrf_list.append(cand["csrf"])
+        for t in all_csrf:
+            if t not in csrf_list:
+                csrf_list.append(t)
+        probed = _probe_lsp(port, csrf_candidates=csrf_list or None, scheme_hint=cand.get("scheme"))
+        if probed and "response" in probed:
+            local_data = probed
+            matched_port = port
+            break
+
+    if local_data and "response" in local_data:
+        with _CACHE_LOCK:
+            if matched_port is not None:
+                _PORT_CACHE = (time.time(), matched_port)
+        groups = local_data["response"].get("groups", [])
+        has_argon = any("argon" in g.get("displayName", "").lower() for g in groups if isinstance(g, dict))
+        # If local probe returned Gemini, 3P, and Argon groups, it is complete
+        if len(groups) >= 3 or (len(groups) >= 2 and has_argon):
             with _CACHE_LOCK:
-                _PORT_CACHE = None
+                _QUOTA_RESULT_CACHE["data"] = local_data
+                _QUOTA_RESULT_CACHE["ts"] = time.time()
+            return local_data
+    else:
+        with _CACHE_LOCK:
+            _PORT_CACHE = None
 
     remote_data = _fetch_remote_fallback()
     if not local_data:
@@ -580,12 +793,13 @@ def extract_quota_duration_from_text(text: str) -> Optional[str]:
 
 
 def check_latest_agy_log_for_quota_error(max_lines: int = 50) -> Optional[str]:
-    """Scan the tail of the latest agy CLI log file for quota errors."""
+    """Scan the tail of the latest agy / desktop log file for quota errors."""
     try:
-        log_dir = os.path.join(get_antigravity_home(), "log")
-        if not os.path.isdir(log_dir):
-            return None
-        files = glob.glob(os.path.join(log_dir, "*.log"))
+        files = []
+        for home_dir in get_antigravity_homes_ordered():
+            log_dir = os.path.join(home_dir, "log")
+            if os.path.isdir(log_dir):
+                files.extend(glob.glob(os.path.join(log_dir, "*.log")))
         if not files:
             return None
         latest_file = max(files, key=os.path.getmtime)

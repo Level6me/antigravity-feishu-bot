@@ -1,0 +1,480 @@
+"""Regression tests for Antigravity Desktop command adaptations (ensuring zero CLI regression)."""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+import tempfile
+import unittest
+import urllib.error
+from unittest.mock import patch
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+
+class _FakeHTTPResp:
+    def __init__(self, obj: dict):
+        self._raw = json.dumps(obj).encode("utf-8")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self):
+        return self._raw
+
+
+class TestDesktopCommandsAdaptation(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cli_home = os.path.join(self.tmp.name, "antigravity-cli")
+        self.desktop_home = os.path.join(self.tmp.name, "antigravity")
+        self.cfg_dir = os.path.join(self.tmp.name, "config")
+        self.proj_dir = os.path.join(self.tmp.name, "workspace")
+        for d in (self.cli_home, self.desktop_home, self.cfg_dir, self.proj_dir):
+            os.makedirs(d, exist_ok=True)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _desktop_env(self, extra: dict | None = None) -> dict:
+        env = {
+            "FEISHU_BOT_FLAVOR": "desktop",
+            "ANTIGRAVITY_DESKTOP_HOME": self.desktop_home,
+            "ANTIGRAVITY_CONFIG_DIR": self.cfg_dir,
+        }
+        if extra:
+            env.update(extra)
+        return env
+
+    def test_quota_desktop_multi_port_connect_headers_and_get_user_status(self) -> None:
+        from cards import stats_cards
+        from utils import quota
+
+        quota._PORT_CACHE = None
+        quota._QUOTA_RESULT_CACHE = {"ts": 0.0, "data": None}
+        quota._LSP_FAST_HINT = {"port": None, "scheme": "https", "csrf": None, "ts": 0.0}
+        quota._LSP_ACCOUNT_EMAIL_CACHE = {"email": "", "ts": 0.0}
+        stats_cards._ACCOUNT_EMAIL_CACHE = {"email": "", "mtime": -1.0, "ts": 0.0}
+
+        captured_headers = []
+
+        def fake_urlopen(req, context=None, timeout=3):
+            url = req.full_url
+            captured_headers.append((url, dict(req.header_items())))
+            if ":41000/" in url:
+                raise urllib.error.URLError("Connection refused")
+            if ":42000/" in url and url.endswith("/RetrieveUserQuotaSummary"):
+                raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+            if ":42000/" in url and url.endswith("/GetUserStatus"):
+                return _FakeHTTPResp({
+                    "userStatus": {
+                        "email": "desktop-user@example.com",
+                        "cascadeModelConfigData": {
+                            "clientModelConfigs": [
+                                {
+                                    "label": "Gemini 3.8 Pro (High)",
+                                    "quotaInfo": {"remainingFraction": 0.85, "resetTime": "2026-12-03T12:00:00Z"},
+                                },
+                                {
+                                    "label": "Claude Sonnet 5.5",
+                                    "quotaInfo": {"remainingFraction": 0.60, "resetTime": "2026-12-03T12:00:00Z"},
+                                },
+                            ]
+                        },
+                    }
+                })
+            raise urllib.error.URLError("Unexpected URL")
+
+        fake_ps = "language_server /Applications/Antigravity.app/language_server_macos_arm --csrf_token tok-desk-777 --port 42000\n"
+        with patch.dict(os.environ, self._desktop_env(), clear=True), \
+             patch("os.path.isdir", side_effect=lambda p: False if p == "/proc" else os.path.exists(p)), \
+             patch("utils.quota._discover_lsof", return_value={41000, 42000}), \
+             patch("subprocess.check_output", return_value=fake_ps), \
+             patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            data = quota.fetch_quota(force_refresh=True)
+            self.assertIsNotNone(data)
+            groups = data["response"]["groups"]
+            names = {g["displayName"] for g in groups}
+            self.assertIn("Gemini", names)
+            self.assertIn("Claude / 3P", names)
+
+            ok_headers = [h for u, h in captured_headers if ":42000/" in u and u.endswith("/GetUserStatus")]
+            self.assertTrue(ok_headers)
+            low_hdrs = {k.lower(): v for k, v in ok_headers[0].items()}
+            self.assertEqual(low_hdrs.get("connect-protocol-version"), "1")
+            self.assertEqual(low_hdrs.get("x-antigravity-csrf-token"), "tok-desk-777")
+            self.assertEqual(low_hdrs.get("x-codeium-csrf-token"), "tok-desk-777")
+
+            self.assertEqual(stats_cards.get_antigravity_account(), "desktop-user@example.com")
+            card = stats_cards.build_quota_card(data)
+            card_str = json.dumps(card, ensure_ascii=False)
+            self.assertIn("desktop-user@example.com", card_str)
+            self.assertIn("Antigravity 桌面端 LS", card_str)
+
+    def test_quota_unwrapped_groups_and_desktop_log_check_and_cli_isolation(self) -> None:
+        import config
+        from utils import quota
+
+        norm = quota._normalize_quota_response({
+            "groups": [{"displayName": "Gemini", "buckets": [{"displayName": "Flash", "remainingFraction": 0.9}]}]
+        })
+        self.assertEqual(norm["response"]["groups"][0]["displayName"], "Gemini")
+
+        d_log_dir = os.path.join(self.desktop_home, "log")
+        os.makedirs(d_log_dir, exist_ok=True)
+        with open(os.path.join(d_log_dir, "desktop.log"), "w", encoding="utf-8") as f:
+            f.write("ERROR Individual quota reached. Resets in 2h10m.\n")
+
+        with patch.dict(os.environ, self._desktop_env(), clear=True):
+            line = quota.check_latest_agy_log_for_quota_error()
+            self.assertIsNotNone(line)
+            self.assertIn("Resets in 2h10m", line)
+
+        with patch.dict(os.environ, {"FEISHU_BOT_FLAVOR": "cli"}, clear=True), \
+             patch.object(config.settings, "antigravity_home", self.cli_home):
+            self.assertFalse(config.is_desktop_flavor())
+            self.assertEqual(config.get_antigravity_homes_ordered(), [self.cli_home])
+            self.assertEqual(
+                config.get_oauth_token_path(),
+                os.path.join(self.cli_home, "antigravity-oauth-token"),
+            )
+
+    def test_mcp_pure_desktop_crud_and_merge(self) -> None:
+        from utils import mcp_manager
+
+        mcp_manager.invalidate_mcp_cache()
+
+        async def _run():
+            with patch.dict(os.environ, self._desktop_env(), clear=True), \
+                 patch.object(mcp_manager, "_get_agy_bin", return_value=None):
+                ok, msg = await mcp_manager.add_mcp_server("desk-fetch", "npx", args=["-y", "@modelcontextprotocol/server-fetch"])
+                self.assertTrue(ok, msg)
+
+                servers, err = await mcp_manager.list_mcp_servers(force_refresh=True)
+                self.assertIsNone(err)
+                self.assertEqual([s["name"] for s in servers], ["desk-fetch"])
+                self.assertTrue(servers[0]["enabled"])
+
+                ok_dis, _ = await mcp_manager.run_raw_mcp_cli(["disable", "desk-fetch"])
+                self.assertTrue(ok_dis)
+                servers2, _ = await mcp_manager.list_mcp_servers(force_refresh=True)
+                self.assertFalse(servers2[0]["enabled"])
+
+                ok_rm, _ = await mcp_manager.remove_mcp_server("desk-fetch")
+                self.assertTrue(ok_rm)
+                servers3, _ = await mcp_manager.list_mcp_servers(force_refresh=True)
+                self.assertEqual(servers3, [])
+
+        asyncio.run(_run())
+
+    def test_skills_and_agyplugin_desktop_discovery_and_pure_desktop_ops(self) -> None:
+        from utils import agy_plugin_manager, skill_manager
+
+        skill_manager.invalidate_skill_cache()
+        agy_plugin_manager.invalidate_agy_plugin_cache()
+
+        d_skill = os.path.join(self.desktop_home, "skills", "desktop-only-skill")
+        os.makedirs(d_skill, exist_ok=True)
+        with open(os.path.join(d_skill, "SKILL.md"), "w", encoding="utf-8") as f:
+            f.write("---\nname: desktop-only-skill\ndescription: Desktop skill\n---\n# Body\n")
+
+        src_plug = os.path.join(self.tmp.name, "my-desk-plugin")
+        os.makedirs(src_plug, exist_ok=True)
+        with open(os.path.join(src_plug, "plugin.json"), "w", encoding="utf-8") as f:
+            json.dump({"name": "my-desk-plugin", "version": "1.0.0", "description": "Demo"}, f)
+
+        d_plug = os.path.join(self.desktop_home, "plugins", "preinstalled-desk")
+        os.makedirs(d_plug, exist_ok=True)
+        with open(os.path.join(d_plug, "plugin.json"), "w", encoding="utf-8") as f:
+            json.dump({"name": "preinstalled-desk", "version": "0.2.0"}, f)
+
+        async def _run():
+            with patch.dict(os.environ, self._desktop_env(), clear=True), \
+                 patch.object(agy_plugin_manager, "_get_agy_bin", return_value=None):
+                sks = skill_manager.list_skills(workspace_dir=self.proj_dir, force_refresh=True)
+                self.assertIn("desktop-only-skill", [s["name"] for s in sks])
+
+                ok_sk, _ = skill_manager.create_custom_skill("shared-new", "Test desc", "Body", scope="global")
+                self.assertTrue(ok_sk)
+                self.assertTrue(os.path.isfile(os.path.join(self.cfg_dir, "skills", "shared-new", "SKILL.md")))
+
+                plugs, err = await agy_plugin_manager.list_agy_plugins(workspace_dir=self.proj_dir, force_refresh=True)
+                self.assertIsNone(err)
+                self.assertIn("preinstalled-desk", [p["name"] for p in plugs])
+
+                ok_val, msg_val = await agy_plugin_manager.validate_agy_plugin(src_plug)
+                self.assertTrue(ok_val, msg_val)
+                self.assertIn("本地结构校验通过", msg_val)
+
+                ok_ins, msg_ins = await agy_plugin_manager.install_agy_plugin(src_plug)
+                self.assertTrue(ok_ins, msg_ins)
+                self.assertTrue(os.path.isfile(os.path.join(self.cfg_dir, "plugins", "my-desk-plugin", "plugin.json")))
+
+        asyncio.run(_run())
+
+    def test_context_brain_gui_launcher_guard_status_mode_and_help(self) -> None:
+        import commands
+        import config
+        from cards import system as sys_cards
+        from utils import get_context_usage_stats
+
+        self.assertTrue(config.is_gui_launcher_binary("/Applications/Antigravity.app/Contents/Resources/app/bin/antigravity"))
+        self.assertFalse(config.is_gui_launcher_binary("/Applications/Antigravity.app/Contents/Resources/app/bin/agy"))
+        self.assertFalse(config.is_gui_launcher_binary("/opt/homebrew/bin/agy"))
+
+        d_conv = "99999999-9999-9999-9999-999999999999"
+        d_tp = os.path.join(self.desktop_home, "brain", d_conv, ".system_generated", "logs", "transcript.jsonl")
+        os.makedirs(os.path.dirname(d_tp), exist_ok=True)
+        with open(d_tp, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "USER_INPUT", "content": "请检查桌面端状态"}) + "\n")
+            f.write(json.dumps({"type": "PLANNER_RESPONSE", "content": "一切正常，所有服务在线。"}) + "\n")
+
+        with patch.dict(os.environ, self._desktop_env(), clear=True):
+            st = get_context_usage_stats({"conversation": d_conv, "model": "gemini-3.8-flash-low"})
+            self.assertGreater(st["total_tokens"], 0)
+            self.assertEqual(st["steps_count"], 2)
+
+            with open(os.path.join(self.desktop_home, "global_memory.json"), "w", encoding="utf-8") as f:
+                json.dump(["桌面端记忆A", "共享记忆"], f)
+            with open(os.path.join(self.cli_home, "global_memory.json"), "w", encoding="utf-8") as f:
+                json.dump(["共享记忆", "CLI记忆B"], f)
+
+            sent_cards = []
+            sent_texts = []
+
+            async def _run_cmds():
+                with patch.object(config.settings, "antigravity_home", self.cli_home), \
+                     patch("commands.is_admin", return_value=True), \
+                     patch("commands.send_interactive_card_sdk", side_effect=lambda mid, c: sent_cards.append(c)), \
+                     patch("commands.send_reply_sdk", side_effect=lambda mid, t: sent_texts.append(t)):
+                    h_brain, _ = await commands.handle_slash_command("/brain", "m1", "oc_1", {}, {}, {}, None)
+                    self.assertTrue(h_brain)
+                    brain_str = json.dumps(sent_cards[-1], ensure_ascii=False)
+                    self.assertIn("桌面端记忆A", brain_str)
+                    self.assertIn("CLI记忆B", brain_str)
+
+                    h_mode, _ = await commands.handle_slash_command("/mode", "m2", "oc_1", {}, {}, {}, None)
+                    self.assertTrue(h_mode)
+                    self.assertIn("不影响 Antigravity 桌面端 GUI", sent_texts[-1])
+
+                    h_desk, _ = await commands.handle_slash_command("/desktop status", "m3", "oc_1", {}, {}, {}, None)
+                    self.assertTrue(h_desk)
+                    self.assertIn("Desktop LS 状态", sent_texts[-1])
+
+            asyncio.run(_run_cmds())
+
+            status_card = sys_cards.build_status_card(
+                1.2, 64.0, "5分钟", "online", 0, "", "v3.4",
+                bot_stats={
+                    "total_requests": 3,
+                    "success_requests": 3,
+                    "failed_requests": 0,
+                    "bot_flavor": "desktop",
+                    "desktop_ls": {"online": True, "ls_address": "127.0.0.1:45678", "sidecar_active": True},
+                },
+            )
+            st_str = json.dumps(status_card, ensure_ascii=False)
+            self.assertIn("Antigravity 桌面端", st_str)
+            self.assertIn("127.0.0.1:45678", st_str)
+
+            help_card = sys_cards.build_help_card(is_admin_user=True)
+            help_str = json.dumps(help_card, ensure_ascii=False)
+            self.assertIn("Antigravity 桌面端模式", help_str)
+            self.assertIn("/screen", help_str)
+
+    def test_executor_hydrates_truncated_compact_transcript_from_full(self) -> None:
+        import executor
+
+        log_dir = os.path.join(self.cli_home, "brain", "conv-trunc-1", ".system_generated", "logs")
+        os.makedirs(log_dir, exist_ok=True)
+        compact_p = os.path.join(log_dir, "transcript.jsonl")
+        full_p = os.path.join(log_dir, "transcript_full.jsonl")
+
+        full_body = (
+            "### 一、更新验证\n已完成 macOS 桌面端更新（提交 55fd398）。\n\n"
+            + ("### 二、详细功能清单\n- P0/P1/P2 桌面端增强详情说明。\n" * 60)
+            + "\n### 三、结语\n全部验证完成。"
+        )
+        compact_body = (
+            "### 一、更新验证\n已完成 macOS 桌面端更新（提交 55fd398）。"
+            "<truncated 4309 bytes>"
+            "\n### 三、结语\n全部验证完成。"
+        )
+
+        with open(compact_p, "w", encoding="utf-8") as cf:
+            cf.write(json.dumps({"type": "USER_INPUT", "content": "执行并列出功能"}) + "\n")
+            cf.write(json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": compact_body}) + "\n")
+        with open(full_p, "w", encoding="utf-8") as ff:
+            ff.write(json.dumps({"type": "USER_INPUT", "content": "执行并列出功能"}) + "\n")
+            ff.write(json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": full_body}) + "\n")
+
+        recovered = executor.extract_final_response_from_transcript(compact_p, initial_size=0)
+        self.assertIsNotNone(recovered)
+        self.assertNotIn("<truncated", recovered)
+        self.assertIn("详细功能清单", recovered)
+        self.assertEqual(len(recovered), len(full_body))
+
+    def test_p1_desktop_conversations_search_tree_schedules_and_completion_push(self) -> None:
+        import commands
+        from utils import desktop_bridge
+
+        cid1 = "aaaaaaaa-1111-2222-3333-444444444444"
+        cid2 = "bbbbbbbb-1111-2222-3333-555555555555"
+        tp1 = os.path.join(self.desktop_home, "brain", cid1, ".system_generated", "logs", "transcript.jsonl")
+        os.makedirs(os.path.dirname(tp1), exist_ok=True)
+        with open(tp1, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "USER_INPUT", "content": "排查 OpenWrt QEMU 网卡桥接"}) + "\n")
+            f.write(json.dumps({"type": "PLANNER_RESPONSE", "content": "已修复 QEMU socat 转发配置。"}) + "\n")
+
+        with open(os.path.join(self.desktop_home, "schedules.json"), "w", encoding="utf-8") as f:
+            json.dump({"schedules": [{"id": "s1", "name": "每日巡检", "cron": "0 9 * * *", "prompt": "检查磁盘"}]}, f)
+
+        def fake_cs(method, payload, timeout=8.0):
+            if method == "ListConversations":
+                return {
+                    "conversations": [
+                        {"id": cid1, "annotations": {"title": "OpenWrt 排查"}, "metadata": {}, "state": {"runState": "RUN_STATE_RUNNING"}},
+                        {"id": cid2, "annotations": {"title": "子Agent分析"}, "metadata": {"parentConversationId": cid1}, "state": {"runState": "RUN_STATE_IDLE"}},
+                    ]
+                }
+            if method == "GetConversation":
+                return {"id": cid1, "state": {"runState": "RUN_STATE_IDLE", "summary": "桌面端任务执行完毕"}}
+            return None
+
+        with patch.dict(os.environ, self._desktop_env(), clear=True), \
+             patch.object(desktop_bridge, "_call_conversation_service", side_effect=fake_cs):
+            convs = desktop_bridge.list_desktop_conversations()
+            self.assertEqual(len(convs), 2)
+
+            hits = desktop_bridge.search_desktop_conversations("socat")
+            self.assertTrue(hits)
+            self.assertEqual(hits[0]["conv_id"], cid1)
+
+            tree = desktop_bridge.get_desktop_agent_tree()
+            self.assertEqual(tree["running_count"], 1)
+            self.assertEqual(len(tree["children_map"][cid1]), 1)
+
+            scheds = desktop_bridge.list_desktop_native_schedules()
+            self.assertEqual(len(scheds), 1)
+            self.assertEqual(scheds[0]["name"], "每日巡检")
+
+            # Bind + completion auto-push detection
+            sdata: dict = {"desktop_notify": True}
+            b_res = desktop_bridge.bind_desktop_conversation(sdata, "aaaaaaaa")
+            self.assertTrue(b_res["ok"])
+            self.assertEqual(b_res["desktop_conv_id"], cid1)
+            sdata["desktop_handoff"]["last_run_state"] = "RUN_STATE_RUNNING"
+            upd = desktop_bridge.poll_desktop_completion_update("oc_push", sdata)
+            self.assertIsNotNone(upd)
+            self.assertIn("桌面端任务执行完毕", upd["summary_preview"])
+
+            # Slash command checks: /desktop list|search|tree|cron|notify on
+            replies = []
+
+            async def _run_slash():
+                with patch("commands.is_admin", return_value=True), \
+                     patch("commands.send_reply_sdk", side_effect=lambda mid, txt: replies.append(txt)), \
+                     patch("commands.save_session_async", return_value=None):
+                    for cmd in ("/desktop list", "/desktop search socat", "/desktop tree", "/desktop cron", "/desktop notify on"):
+                        handled, _ = await commands.handle_slash_command(cmd, "m", "oc_1", sdata, {}, {}, None)
+                        self.assertTrue(handled)
+
+            asyncio.run(_run_slash())
+            joined = "\n".join(replies)
+            self.assertIn("OpenWrt 排查", joined)
+            self.assertIn("socat", joined)
+            self.assertIn("Agent 会话树", joined)
+            self.assertIn("每日巡检", joined)
+            self.assertTrue(sdata.get("desktop_notify"))
+
+    def test_p2_macos_desktop_tools_plugin_and_cli_isolation(self) -> None:
+        from unittest.mock import MagicMock
+        from plugins.macos_desktop_tools.plugin import MacOSDesktopToolsPlugin, build_mac_health_card
+
+        plug_dir = os.path.join(BASE_DIR, "plugins", "macos_desktop_tools")
+        with open(os.path.join(plug_dir, "manifest.json"), "r", encoding="utf-8") as f:
+            manifest = json.load(f)
+
+        # 1. CLI flavor isolation: initialize must NOT start monitor thread
+        with patch.dict(os.environ, {"FEISHU_BOT_FLAVOR": "cli"}, clear=True):
+            cli_plug = MacOSDesktopToolsPlugin(plug_dir, manifest)
+            cli_plug.initialize()
+            self.assertIsNone(cli_plug._monitor_thread)
+
+        # 2. macOS commands with mocked subprocess
+        mac_plug = MacOSDesktopToolsPlugin(plug_dir, manifest)
+        sent_texts = []
+        sent_cards = []
+        mac_plug.send_reply_text_async = lambda mid, txt: asyncio.sleep(0, result=sent_texts.append(txt))
+        mac_plug.send_reply_card_async = lambda mid, card: asyncio.sleep(0, result=sent_cards.append(card))
+        mac_plug.send_card = lambda cid, card: sent_cards.append(card)
+
+        fake_ok = MagicMock(returncode=0, stdout="API_KEY=secret123456\nhello mac", stderr="")
+        fake_popen = MagicMock()
+        fake_popen.poll.return_value = None
+
+        async def _run_mac():
+            with patch("plugins.macos_desktop_tools.plugin.is_admin", return_value=True), \
+                 patch.object(sys, "platform", "darwin"), \
+                 patch("subprocess.run", return_value=fake_ok), \
+                 patch("subprocess.Popen", return_value=fake_popen), \
+                 patch("shutil.which", return_value="/usr/bin/caffeinate"), \
+                 patch("os.path.exists", return_value=True):
+                self.assertTrue(await mac_plug.on_command("/clip", "get", "oc_1", "m1", {}))
+                self.assertIn("API_KEY=***", sent_texts[-1])
+                self.assertNotIn("secret123456", sent_texts[-1])
+
+                self.assertTrue(await mac_plug.on_command("/clip", "set hello", "oc_1", "m2", {}))
+                self.assertIn("已写入 Mac 剪贴板", sent_texts[-1])
+
+                self.assertTrue(await mac_plug.on_command("/focus", "", "oc_1", "m3", {}))
+                self.assertIn("Antigravity", sent_texts[-1])
+
+                self.assertTrue(await mac_plug.on_command("/awake", "30m", "oc_1", "m4", {}))
+                self.assertTrue(mac_plug._is_awake_running())
+                self.assertTrue(await mac_plug.on_command("/awake", "off", "oc_1", "m5", {}))
+                self.assertFalse(mac_plug._is_awake_running())
+
+                self.assertTrue(await mac_plug.on_command("/macnotify", "测试 | 构建完成", "oc_1", "m6", {}))
+                self.assertIn("原生通知", sent_texts[-1])
+
+                self.assertTrue(await mac_plug.on_command("/machealth", "", "oc_1", "m7", {}))
+                self.assertTrue(sent_cards)
+
+        asyncio.run(_run_mac())
+
+        # 3. Low-disk warning card & 6-hour rate-limit
+        high_snap = {
+            "disk_path": "/System/Volumes/Data",
+            "disk_total_gb": 228.0,
+            "disk_used_gb": 221.4,
+            "disk_free_gb": 6.6,
+            "disk_pct": 97.1,
+            "disk_warning": True,
+            "disk_warn_pct": 92.0,
+            "memory": "70%",
+            "load_avg": "1.2 / 1.1 / 1.0",
+            "desktop_ls": {"online": True, "ls_address": "127.0.0.1:45678"},
+        }
+        card_warn = build_mac_health_card(high_snap)
+        self.assertEqual(card_warn["header"]["template"], "red")
+        self.assertIn("低磁盘空间预警", json.dumps(card_warn, ensure_ascii=False))
+
+        with patch.object(sys, "platform", "darwin"), \
+             patch("plugins.macos_desktop_tools.plugin.collect_mac_health_snapshot", return_value=high_snap), \
+             patch("utils.auth.get_admin_chat_id", return_value="oc_admin"):
+            self.assertTrue(mac_plug._check_and_push_disk_alert(now_ts=10000.0))
+            # Second call within 6h must be rate-limited
+            self.assertFalse(mac_plug._check_and_push_disk_alert(now_ts=10060.0))
+            # Call after 6h triggers again
+            self.assertTrue(mac_plug._check_and_push_disk_alert(now_ts=10000.0 + 7 * 3600))
+
+
+if __name__ == "__main__":
+    unittest.main()

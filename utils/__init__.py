@@ -136,40 +136,86 @@ def get_context_usage_stats(session_data=None):
 
     transcript_path = None
 
+    def _resolve_transcript_for_conv(cid: str) -> str:
+        if not cid:
+            return ""
+        p_cli = get_transcript_path(cid)
+        if os.path.exists(p_cli):
+            return p_cli
+        try:
+            import config as _cfg
+            if _cfg.is_desktop_flavor() or (isinstance(session_data, dict) and session_data.get("desktop_handoff")):
+                p_desk = os.path.join(
+                    _cfg.get_antigravity_desktop_home(),
+                    "brain",
+                    cid,
+                    ".system_generated",
+                    "logs",
+                    "transcript.jsonl",
+                )
+                if os.path.exists(p_desk):
+                    return p_desk
+        except Exception:
+            pass
+        return ""
+
+    def _candidate_brain_dirs() -> list:
+        dirs = [get_brain_dir()]
+        try:
+            import config as _cfg
+            if _cfg.is_desktop_flavor():
+                d_brain = os.path.join(_cfg.get_antigravity_desktop_home(), "brain")
+                if os.path.normpath(d_brain) != os.path.normpath(dirs[0]):
+                    dirs.insert(0, d_brain)
+        except Exception:
+            pass
+        return dirs
+
     if session_data is not None:
         if conv_id:
-            # 【修复】有明确 conv_id 时，直接使用对应 transcript，
+            # 【修复】有明确 conv_id 时，直接使用对应 transcript（桌面端模式下同时兼容桌面端 brain 目录），
             # 绝不进行"扫描最新文件"的兜底，防止误选 subagent transcript 导致数值大幅跳变
-            p = get_transcript_path(conv_id)
-            if os.path.exists(p):
-                transcript_path = p
+            resolved_tp = _resolve_transcript_for_conv(conv_id)
+            if resolved_tp:
+                transcript_path = resolved_tp
         else:
-            # 仅在 conv_id 完全缺失时（新会话刚发起）才走一次兜底扫描
-            brain_dir = get_brain_dir()
-            if os.path.exists(brain_dir):
+            # 桌面端接力场景下优先尝试关联的 desktop_conv_id
+            dh = session_data.get("desktop_handoff") if isinstance(session_data.get("desktop_handoff"), dict) else {}
+            d_cid = str(dh.get("desktop_conv_id") or "").strip()
+            if d_cid:
+                resolved_tp = _resolve_transcript_for_conv(d_cid)
+                if resolved_tp:
+                    transcript_path = resolved_tp
+                    conv_id = d_cid
+            if not transcript_path:
+                # 仅在 conv_id 完全缺失时（新会话刚发起）才走一次兜底扫描
                 now = time.time()
                 newest_file = None
                 newest_mtime = 0
-                try:
-                    for entry in os.listdir(brain_dir):
-                        entry_path = os.path.join(brain_dir, entry)
-                        if os.path.isdir(entry_path):
-                            fp = os.path.join(entry_path, ".system_generated", "logs", "transcript.jsonl")
-                            if os.path.exists(fp):
-                                mtime = os.path.getmtime(fp)
-                                if mtime > newest_mtime and (now - mtime < 120):
-                                    newest_mtime = mtime
-                                    newest_file = fp
-                                    conv_id = entry
-                except Exception:
-                    pass
+                for brain_dir in _candidate_brain_dirs():
+                    if not os.path.exists(brain_dir):
+                        continue
+                    try:
+                        for entry in os.listdir(brain_dir):
+                            entry_path = os.path.join(brain_dir, entry)
+                            if os.path.isdir(entry_path):
+                                fp = os.path.join(entry_path, ".system_generated", "logs", "transcript.jsonl")
+                                if os.path.exists(fp):
+                                    mtime = os.path.getmtime(fp)
+                                    if mtime > newest_mtime and (now - mtime < 120):
+                                        newest_mtime = mtime
+                                        newest_file = fp
+                                        conv_id = entry
+                    except Exception:
+                        pass
                 if newest_file:
                     transcript_path = newest_file
     else:
-        brain_dir = get_brain_dir()
-        if os.path.exists(brain_dir):
-            newest_file = None
-            newest_mtime = 0
+        newest_file = None
+        newest_mtime = 0
+        for brain_dir in _candidate_brain_dirs():
+            if not os.path.exists(brain_dir):
+                continue
             try:
                 for entry in os.listdir(brain_dir):
                     entry_path = os.path.join(brain_dir, entry)
@@ -183,7 +229,7 @@ def get_context_usage_stats(session_data=None):
                                 conv_id = entry
             except Exception:
                 pass
-            transcript_path = newest_file
+        transcript_path = newest_file
 
     if not transcript_path or not os.path.exists(transcript_path):
         return {

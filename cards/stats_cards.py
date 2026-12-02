@@ -17,11 +17,20 @@ _ACCOUNT_CACHE_TTL = 600.0
 
 
 def get_antigravity_account(allow_network: bool = False) -> str:
-    """获取 antigravity cli 当前登录的账号 Email（带进程级缓存，默认零外网阻塞）"""
+    """获取 Antigravity 当前登录账号 Email（支持 CLI 与桌面端，带进程级缓存，默认零外网阻塞）"""
     try:
-        from config import get_oauth_token_path
-        token_path = get_oauth_token_path()
-        if not os.path.exists(token_path):
+        from config import get_oauth_token_paths, is_desktop_flavor
+        token_paths = get_oauth_token_paths()
+        token_path = next((p for p in token_paths if p and os.path.exists(p)), "")
+        if not token_path:
+            if is_desktop_flavor():
+                try:
+                    from utils.quota import get_cached_lsp_account_email
+                    lsp_email = get_cached_lsp_account_email()
+                    if lsp_email:
+                        return lsp_email
+                except Exception:
+                    pass
             return ""
 
         now = time.time()
@@ -91,6 +100,13 @@ def get_antigravity_account(allow_network: bool = False) -> str:
             return resolved_email
     except Exception:
         pass
+    try:
+        from utils.quota import get_cached_lsp_account_email
+        lsp_email = get_cached_lsp_account_email()
+        if lsp_email:
+            return lsp_email
+    except Exception:
+        pass
     return _ACCOUNT_EMAIL_CACHE.get("email", "")
 
 
@@ -119,8 +135,14 @@ LOCAL_TZ, LOCAL_TZ_STR = get_local_tz_info()
 
 
 def build_quota_card(quota_data):
+    try:
+        from config import is_desktop_flavor
+        desktop_mode = is_desktop_flavor()
+    except Exception:
+        desktop_mode = False
     account_email = get_antigravity_account()
-    header_content = "⚡ **Google AI Pro 额度大盘** (实时同步自本地 LSP)"
+    source_label = "实时同步自 Antigravity 桌面端 LS" if desktop_mode else "实时同步自本地 LSP"
+    header_content = f"⚡ **Google AI Pro 额度大盘** ({source_label})"
     if account_email:
         header_content += f"\n👤 **当前登录账号**: `{account_email}`"
 
@@ -135,9 +157,14 @@ def build_quota_card(quota_data):
     ]
     
     if not quota_data or "response" not in quota_data or "groups" not in quota_data["response"]:
+        err_hint = (
+            "❌ **无法获取桌面端配额数据**\n请确认 macOS 上的 Antigravity 桌面端已启动并完成账号登录，且 Sidecar / 本地语言服务在线后点击「🔄 刷新额度配额」重试。"
+            if desktop_mode
+            else "❌ **无法获取配额数据**\n请检查宿主机上的 Antigravity 登录状态与网络连接。"
+        )
         elements.append({
             "tag": "markdown",
-            "content": "❌ **无法获取配额数据**\n请检查宿主机上的 Antigravity 登录状态与网络连接。"
+            "content": err_hint
         })
     else:
         groups = quota_data["response"]["groups"]

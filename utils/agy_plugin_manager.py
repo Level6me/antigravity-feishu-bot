@@ -24,7 +24,10 @@ _JSONC_TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 
 
 def _get_agy_bin() -> Optional[str]:
-    return config.ANTIGRAVITY_BIN or config.find_antigravity_bin()
+    configured = config.ANTIGRAVITY_BIN
+    if configured and not config.is_gui_launcher_binary(configured):
+        return configured
+    return config.find_antigravity_cli_bin()
 
 
 def is_valid_agy_plugin_name(name: str) -> bool:
@@ -53,11 +56,15 @@ def _parse_jsonc(raw_text: str) -> Optional[Dict[str, Any]]:
 
 def _load_global_plugin_enabled_overrides(config_paths: Optional[List[str]] = None) -> Dict[str, bool]:
     """Read `plugins.<dir_name>.enabled` from `~/.gemini/config/config.json`."""
-    home = os.path.expanduser("~")
-    paths = config_paths if config_paths is not None else [
-        os.path.join(home, ".gemini", "config", "config.json"),
-        os.path.join(config.get_antigravity_home(), "config.json"),
-    ]
+    if config_paths is not None:
+        paths = config_paths
+    else:
+        paths = [
+            os.path.join(config.get_antigravity_config_dir(), "config.json"),
+            os.path.join(config.get_antigravity_home(), "config.json"),
+        ]
+        if config.is_desktop_flavor():
+            paths.insert(1, os.path.join(config.get_antigravity_desktop_home(), "config.json"))
     overrides: Dict[str, bool] = {}
     for p in paths:
         if not p or not os.path.isfile(p):
@@ -224,14 +231,20 @@ def _discover_local_agy_plugins(
     if plugin_roots is not None:
         roots = list(plugin_roots)
     else:
-        home = os.path.expanduser("~")
+        cfg_dir = config.get_antigravity_config_dir()
         agy_home = config.get_antigravity_home()
         roots = []
         if workspace_dir and os.path.isdir(workspace_dir):
             for dot in (".agents", ".agent", "_agents", "_agent"):
                 roots.append(("workspace", os.path.join(workspace_dir, dot, "plugins")))
-        roots.append(("global", os.path.join(home, ".gemini", "config", "plugins")))
+        roots.append(("global", os.path.join(cfg_dir, "plugins")))
+        if config.is_desktop_flavor():
+            desktop_home = config.get_antigravity_desktop_home()
+            roots.append(("global", os.path.join(desktop_home, "plugins")))
         roots.append(("global", os.path.join(agy_home, "plugins")))
+        if config.is_desktop_flavor():
+            desktop_home = config.get_antigravity_desktop_home()
+            roots.append(("builtin", os.path.join(desktop_home, "builtin", "plugins")))
         roots.append(("builtin", os.path.join(agy_home, "builtin", "plugins")))
 
     discovered: Dict[str, Dict[str, Any]] = {}
@@ -305,7 +318,11 @@ async def list_agy_plugins(
         plugin_roots=plugin_roots,
         config_paths=config_paths,
     )
-    ok, stdout_s, stderr_s = await _exec_agy_plugin(["list", "--json"], timeout_seconds=15.0)
+    desktop_mode = config.is_desktop_flavor()
+    if desktop_mode and not _get_agy_bin():
+        ok, stdout_s, stderr_s = True, "", ""
+    else:
+        ok, stdout_s, stderr_s = await _exec_agy_plugin(["list", "--json"], timeout_seconds=15.0)
     if ok and stdout_s.startswith("["):
         try:
             cli_items = json.loads(stdout_s)
@@ -376,7 +393,7 @@ async def list_agy_plugins(
 
 def _update_local_plugin_config_enabled(target_name: str, enabled: bool, config_path: Optional[str] = None) -> bool:
     """Fallback persistence in `~/.gemini/config/config.json` when CLI toggle targets a local/builtin directory plugin."""
-    cfg_file = config_path or os.path.join(os.path.expanduser("~"), ".gemini", "config", "config.json")
+    cfg_file = config_path or os.path.join(config.get_antigravity_config_dir(), "config.json")
     try:
         os.makedirs(os.path.dirname(cfg_file), exist_ok=True)
         data: Dict[str, Any] = {}
@@ -433,7 +450,7 @@ async def uninstall_agy_plugin(name: str, plugin_path: str = "", scope: str = ""
         return True, f"已卸载 Antigravity 原生插件 `{clean_name}`"
 
     # If it is a manually installed directory inside ~/.gemini/config/plugins/<clean_name>, remove it safely
-    global_plugins_root = os.path.realpath(os.path.join(os.path.expanduser("~"), ".gemini", "config", "plugins"))
+    global_plugins_root = os.path.realpath(os.path.join(config.get_antigravity_config_dir(), "plugins"))
     candidate_dir = os.path.realpath(plugin_path) if plugin_path else os.path.realpath(os.path.join(global_plugins_root, clean_name))
     if candidate_dir.startswith(global_plugins_root + os.sep) and os.path.isdir(candidate_dir):
         try:
@@ -461,11 +478,27 @@ async def install_agy_plugin(target: str) -> Tuple[bool, str]:
         msg = out_s or err_s or f"已成功安装插件 `{clean_target}`"
         return True, msg[:360]
 
+    # Pure-desktop / local directory direct install fallback into ~/.gemini/config/plugins/
+    if os.path.isdir(clean_target) and config.is_desktop_flavor():
+        inspected = _inspect_plugin_directory(clean_target, scope="global", enabled_overrides={})
+        if inspected:
+            global_plugins_root = os.path.join(config.get_antigravity_config_dir(), "plugins")
+            os.makedirs(global_plugins_root, exist_ok=True)
+            plug_dir_name = re.sub(r"[^A-Za-z0-9._-]", "-", inspected["dir_name"]) or "custom-plugin"
+            dest_dir = os.path.join(global_plugins_root, plug_dir_name)
+            try:
+                if os.path.realpath(clean_target) != os.path.realpath(dest_dir):
+                    shutil.copytree(clean_target, dest_dir, dirs_exist_ok=True)
+                invalidate_agy_plugin_cache()
+                return True, f"已直接安装桌面端插件 `{inspected['name']}` 至 `{dest_dir}`"
+            except Exception as exc:
+                return False, f"复制插件目录失败：{exc}"
+
     # If target is a GitHub URL and `agy plugin install` requires a local directory, clone and install
     if re.match(r"^https?://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", clean_target, re.IGNORECASE):
         repo_name = clean_target.rstrip("/").split("/")[-1].replace(".git", "") or "custom-plugin"
         repo_name = re.sub(r"[^A-Za-z0-9._-]", "-", repo_name)
-        global_plugins_root = os.path.join(os.path.expanduser("~"), ".gemini", "config", "plugins")
+        global_plugins_root = os.path.join(config.get_antigravity_config_dir(), "plugins")
         os.makedirs(global_plugins_root, exist_ok=True)
         dest_dir = os.path.join(global_plugins_root, repo_name)
         try:
@@ -480,7 +513,7 @@ async def install_agy_plugin(target: str) -> Tuple[bool, str]:
             if proc.returncode != 0:
                 return False, f"Git 克隆插件仓库失败：{(g_err or b'').decode('utf-8', errors='replace').strip()[:240]}"
             ok2, out2, err2 = await _exec_agy_plugin(["install", dest_dir], timeout_seconds=30.0)
-            if ok2 or os.path.isfile(os.path.join(dest_dir, "plugin.json")):
+            if ok2 or _inspect_plugin_directory(dest_dir, scope="global", enabled_overrides={}):
                 invalidate_agy_plugin_cache()
                 return True, f"已从 GitHub 克隆并安装原生插件 `{repo_name}`"
             return False, (err2 or out2 or "安装失败")[:360]
@@ -514,6 +547,14 @@ async def validate_agy_plugin(target: str, strict: bool = False) -> Tuple[bool, 
     if strict:
         argv.append("--strict")
     ok, out_s, err_s = await _exec_agy_plugin(argv, timeout_seconds=30.0)
+    if not ok and not _get_agy_bin() and os.path.isdir(clean_target):
+        inspected = _inspect_plugin_directory(clean_target, scope="workspace", enabled_overrides={})
+        if inspected:
+            comps = inspected.get("components") or {}
+            comp_parts = [f"{k}: {v}" for k, v in comps.items() if v]
+            comp_str = " · ".join(comp_parts) if comp_parts else "无组件"
+            return True, f"插件 `{inspected['name']}` 本地结构校验通过（组件：{comp_str}；桌面端无 CLI 本地模式）"
+        return False, f"目录 `{clean_target}` 下未检测到合法插件清单（`plugin.json` / `.antigravity-plugin/plugin.json`）。"
     if out_s.startswith("{"):
         try:
             rep = json.loads(out_s)

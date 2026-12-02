@@ -78,18 +78,135 @@ def is_valid_mcp_name(name: str) -> bool:
 
 
 def _get_agy_bin() -> Optional[str]:
-    return config.ANTIGRAVITY_BIN or config.find_antigravity_bin()
+    configured = config.ANTIGRAVITY_BIN
+    if configured and not config.is_gui_launcher_binary(configured):
+        return configured
+    return config.find_antigravity_cli_bin()
 
 
 def _candidate_mcp_config_paths() -> List[str]:
     home = os.path.expanduser("~")
-    return [
-        os.path.join(home, ".gemini", "antigravity-cli", "mcp_config.json"),
-        os.path.join(home, ".gemini", "antigravity-cli", "settings.json"),
-        os.path.join(home, ".gemini", "antigravity", "mcp_config.json"),
-        os.path.join(home, ".gemini", "settings.json"),
-        os.path.join(home, ".gemini", "mcp_config.json"),
-    ]
+    cli_home = config.get_antigravity_home()
+    desktop_home = config.get_antigravity_desktop_home()
+    cfg_dir = config.get_antigravity_config_dir()
+    if config.is_desktop_flavor():
+        raw = [
+            os.path.join(cli_home, "mcp_config.json"),
+            os.path.join(cli_home, "settings.json"),
+            os.path.join(home, ".gemini", "settings.json"),
+            os.path.join(home, ".gemini", "mcp_config.json"),
+            os.path.join(cfg_dir, "mcp_config.json"),
+            os.path.join(desktop_home, "mcp_config.json"),
+        ]
+    else:
+        raw = [
+            os.path.join(cli_home, "mcp_config.json"),
+            os.path.join(cli_home, "settings.json"),
+            os.path.join(desktop_home, "mcp_config.json"),
+            os.path.join(home, ".gemini", "settings.json"),
+            os.path.join(home, ".gemini", "mcp_config.json"),
+        ]
+    deduped: List[str] = []
+    seen = set()
+    for p in raw:
+        norm = os.path.normpath(p)
+        if norm not in seen:
+            seen.add(norm)
+            deduped.append(norm)
+    return deduped
+
+
+def _desktop_primary_mcp_config_path() -> str:
+    """Return writable Desktop MCP config path (`~/.gemini/antigravity/mcp_config.json`)."""
+    return os.path.join(config.get_antigravity_desktop_home(), "mcp_config.json")
+
+
+def _atomic_write_json(path: str, data: Dict[str, Any]) -> None:
+    import tempfile
+    parent = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".mcp_cfg_", suffix=".json", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _mutate_desktop_mcp_config(
+    action: str,
+    name: str,
+    entry: Optional[Dict[str, Any]] = None,
+    *,
+    config_path: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Direct JSON mutation fallback for Antigravity Desktop `mcp_config.json`."""
+    target_paths: List[str] = []
+    if config_path:
+        target_paths = [config_path]
+    else:
+        primary = _desktop_primary_mcp_config_path()
+        shared = os.path.join(config.get_antigravity_config_dir(), "mcp_config.json")
+        if action in ("enable", "disable", "remove"):
+            # Prefer updating the file where the server actually exists
+            for cand in (primary, shared):
+                if os.path.isfile(cand):
+                    try:
+                        with open(cand, "r", encoding="utf-8") as f:
+                            obj = json.load(f)
+                        if isinstance(obj, dict) and isinstance(obj.get("mcpServers"), dict) and name in obj["mcpServers"]:
+                            target_paths.append(cand)
+                    except Exception:
+                        pass
+        if not target_paths:
+            target_paths = [primary]
+
+    try:
+        changed = False
+        for cfg_path in target_paths:
+            data: Dict[str, Any] = {}
+            if os.path.isfile(cfg_path):
+                with open(cfg_path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    data = loaded
+            servers = data.get("mcpServers")
+            if not isinstance(servers, dict):
+                servers = {}
+                data["mcpServers"] = servers
+
+            if action == "add":
+                if not isinstance(entry, dict):
+                    return False, "无效的 MCP 服务配置项"
+                servers[name] = entry
+                changed = True
+            elif action in ("enable", "disable"):
+                if name not in servers or not isinstance(servers.get(name), dict):
+                    continue
+                servers[name]["disabled"] = (action == "disable")
+                servers[name].pop("enabled", None)
+                changed = True
+            elif action == "remove":
+                if name not in servers:
+                    continue
+                servers.pop(name, None)
+                changed = True
+
+            if changed:
+                _atomic_write_json(cfg_path, data)
+
+        if not changed:
+            return False, f"桌面端 MCP 配置中未找到服务 `{name}`"
+        return True, "ok"
+    except Exception as exc:
+        return False, f"写入桌面端 MCP 配置失败：{exc}"
 
 
 def _load_local_mcp_config_metadata(
@@ -343,10 +460,17 @@ async def list_mcp_servers(
             return [dict(s) for s in _MCP_LIST_CACHE["servers"]], _MCP_LIST_CACHE["err"]
 
     cfg_meta = _load_local_mcp_config_metadata(config_paths=config_paths)
+    desktop_mode = config.is_desktop_flavor()
+    if desktop_mode and not _get_agy_bin():
+        res = sorted(cfg_meta.values(), key=lambda x: x["name"].lower())
+        if use_cache:
+            _MCP_LIST_CACHE.update({"ts": _time.time(), "servers": res, "err": None})
+        return res, None
+
     ok, stdout_s, stderr_s = await _exec_agy_mcp(["list"], timeout_seconds=15.0)
     if not ok:
-        # If CLI fails (e.g., sandbox read-only), fall back to local config metadata if present
-        if cfg_meta:
+        # If CLI fails (e.g., sandbox read-only or desktop-only install), fall back to local config metadata
+        if cfg_meta or desktop_mode:
             res = sorted(cfg_meta.values(), key=lambda x: x["name"].lower())
             if use_cache:
                 _MCP_LIST_CACHE.update({"ts": _time.time(), "servers": res, "err": None})
@@ -356,6 +480,11 @@ async def list_mcp_servers(
 
     cli_servers = parse_agy_mcp_list_output(stdout_s)
     if not cli_servers and "no mcp servers configured" in stdout_s.lower():
+        if desktop_mode and cfg_meta:
+            res = sorted(cfg_meta.values(), key=lambda x: x["name"].lower())
+            if use_cache:
+                _MCP_LIST_CACHE.update({"ts": _time.time(), "servers": res, "err": None})
+            return res, None
         if use_cache:
             _MCP_LIST_CACHE.update({"ts": _time.time(), "servers": [], "err": None})
         return [], None
@@ -376,6 +505,12 @@ async def list_mcp_servers(
         base["target"] = mask_sensitive_text(base.get("target") or "")
         merged_by_name[name] = base
 
+    # In desktop flavor, also preserve servers configured only in Desktop/shared mcp_config.json
+    if desktop_mode and cfg_meta:
+        for srv_name, meta_obj in cfg_meta.items():
+            if srv_name not in merged_by_name:
+                merged_by_name[srv_name] = dict(meta_obj)
+
     # If `agy mcp list` returned non-empty text we couldn't parse line-by-line, surface config entries
     if not merged_by_name and cfg_meta:
         merged_by_name.update(cfg_meta)
@@ -391,10 +526,18 @@ async def set_mcp_server_enabled(name: str, enabled: bool) -> Tuple[bool, str]:
     if not is_valid_mcp_name(clean_name):
         return False, f"非法 MCP 服务名称：`{clean_name}`"
     action = "enable" if enabled else "disable"
+    verb = "已启用" if enabled else "已禁用"
+    if config.is_desktop_flavor():
+        dk_ok, _ = _mutate_desktop_mcp_config(action, clean_name)
+        cli_ok, out_s, err_s = (await _exec_agy_mcp([action, clean_name], timeout_seconds=20.0)) if _get_agy_bin() else (False, "", "")
+        if dk_ok or cli_ok:
+            invalidate_mcp_cache()
+            return True, f"{verb} MCP 服务 `{clean_name}`"
+        return False, mask_sensitive_text(err_s or out_s or f"{action} 失败")
+
     ok, out_s, err_s = await _exec_agy_mcp([action, clean_name], timeout_seconds=20.0)
     if ok:
         invalidate_mcp_cache()
-        verb = "已启用" if enabled else "已禁用"
         return True, f"{verb} MCP 服务 `{clean_name}`"
     return False, mask_sensitive_text(err_s or out_s or f"{action} 失败")
 
@@ -403,6 +546,14 @@ async def remove_mcp_server(name: str) -> Tuple[bool, str]:
     clean_name = (name or "").strip()
     if not is_valid_mcp_name(clean_name):
         return False, f"非法 MCP 服务名称：`{clean_name}`"
+    if config.is_desktop_flavor():
+        dk_ok, _ = _mutate_desktop_mcp_config("remove", clean_name)
+        cli_ok, out_s, err_s = (await _exec_agy_mcp(["remove", clean_name], timeout_seconds=20.0)) if _get_agy_bin() else (False, "", "")
+        if dk_ok or cli_ok:
+            invalidate_mcp_cache()
+            return True, f"已移除 MCP 服务 `{clean_name}`"
+        return False, mask_sensitive_text(err_s or out_s or "移除失败")
+
     ok, out_s, err_s = await _exec_agy_mcp(["remove", clean_name], timeout_seconds=20.0)
     if ok:
         invalidate_mcp_cache()
@@ -480,6 +631,45 @@ async def add_mcp_server(
     if t_norm == "stdio" and extra_args:
         argv.extend(extra_args)
 
+    if config.is_desktop_flavor():
+        desktop_entry: Dict[str, Any] = {}
+        if t_norm == "http":
+            desktop_entry["serverUrl"] = clean_target
+            desktop_entry["type"] = "http"
+            if headers:
+                hdr_map = {}
+                for h in headers:
+                    if ":" in h:
+                        hk, _, hv = h.partition(":")
+                        if hk.strip():
+                            hdr_map[hk.strip()] = hv.strip()
+                if hdr_map:
+                    desktop_entry["headers"] = hdr_map
+        else:
+            desktop_entry["command"] = clean_target
+            if extra_args:
+                desktop_entry["args"] = extra_args
+        if env_pairs:
+            env_map = {}
+            for kv in env_pairs:
+                if "=" in kv:
+                    ek, _, ev = kv.partition("=")
+                    if ek.strip():
+                        env_map[ek.strip()] = ev.strip()
+            if env_map:
+                desktop_entry["env"] = env_map
+
+        dk_ok, dk_err = _mutate_desktop_mcp_config("add", clean_name, desktop_entry)
+        cli_ok = False
+        out_s = ""
+        err_s = ""
+        if _get_agy_bin():
+            cli_ok, out_s, err_s = await _exec_agy_mcp(argv, timeout_seconds=25.0)
+        if dk_ok or cli_ok:
+            invalidate_mcp_cache()
+            return True, f"已添加/更新桌面端 MCP 服务 `{clean_name}`（`{t_norm}`）"
+        return False, mask_sensitive_text(dk_err or err_s or out_s or "添加失败")
+
     ok, out_s, err_s = await _exec_agy_mcp(argv, timeout_seconds=25.0)
     if ok:
         invalidate_mcp_cache()
@@ -503,7 +693,18 @@ async def add_mcp_from_template(template_id: str, workspace_dir: Optional[str] =
 
 
 async def run_raw_mcp_cli(parsed_args: List[str]) -> Tuple[bool, str]:
-    """Run raw `agy mcp <parsed_args...>` for slash-command compatibility."""
+    """Run raw `agy mcp <parsed_args...>` for slash-command compatibility (with desktop JSON sync/fallback)."""
+    if config.is_desktop_flavor() and parsed_args:
+        sub = str(parsed_args[0]).strip().lower()
+        if sub in ("enable", "disable") and len(parsed_args) >= 2:
+            return await set_mcp_server_enabled(parsed_args[1], enabled=(sub == "enable"))
+        if sub == "remove" and len(parsed_args) >= 2:
+            return await remove_mcp_server(parsed_args[1])
+        if sub == "add" and len(parsed_args) >= 3 and not _get_agy_bin():
+            # Simple pure-desktop fallback for `/mcp add <name> <target> [args...]`
+            clean_tail = [a for a in parsed_args[1:] if a != "--"]
+            if len(clean_tail) >= 2 and not clean_tail[0].startswith("-"):
+                return await add_mcp_server(clean_tail[0], clean_tail[1], args=clean_tail[2:])
     ok, out_s, err_s = await _exec_agy_mcp(parsed_args, timeout_seconds=25.0)
     combined = "\n".join(x for x in (out_s, err_s) if x).strip()
     return ok, mask_sensitive_text(combined or ("执行成功" if ok else "执行失败"))

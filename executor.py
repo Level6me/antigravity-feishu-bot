@@ -786,9 +786,83 @@ def extract_final_response_from_turn_lines(turn_lines):
         log.error(f"extract_final_response_from_turn_lines error: {e}")
         return None
 
+_RE_COMPACT_TRUNCATED = re.compile(r"<truncated\s+\d+\s+bytes>", re.IGNORECASE)
+
+
+def _hydrate_truncated_reply_from_full_transcript(transcript_path: str, compact_reply: str) -> str:
+    """When compact `transcript.jsonl` folded a long reply with `<truncated N bytes>`,
+    recover the exact untruncated text from sibling `transcript_full.jsonl`."""
+    if not compact_reply or not _RE_COMPACT_TRUNCATED.search(compact_reply):
+        return compact_reply
+    if not transcript_path:
+        return compact_reply
+    full_path = os.path.join(os.path.dirname(os.path.abspath(transcript_path)), "transcript_full.jsonl")
+    if not os.path.isfile(full_path):
+        return compact_reply
+
+    m_trunc = _RE_COMPACT_TRUNCATED.search(compact_reply)
+    prefix_hint = compact_reply[: m_trunc.start()].strip() if m_trunc else ""
+    suffix_hint = compact_reply[m_trunc.end() :].strip() if m_trunc else ""
+    prefix_key = prefix_hint[:80] if len(prefix_hint) >= 16 else prefix_hint
+    suffix_key = suffix_hint[-80:] if len(suffix_hint) >= 16 else suffix_hint
+
+    try:
+        fsize = os.path.getsize(full_path)
+        read_start = max(0, fsize - 4 * 1024 * 1024)
+        with open(full_path, "rb") as bf:
+            if read_start > 0:
+                bf.seek(read_start)
+            raw_bytes = bf.read()
+        raw_lines = raw_bytes.decode("utf-8", errors="ignore").splitlines()
+        if read_start > 0 and raw_lines:
+            raw_lines = raw_lines[1:]
+
+        best_fallback = ""
+        for raw_line in reversed(raw_lines):
+            raw_line = raw_line.strip()
+            if not raw_line:
+                continue
+            try:
+                data = json.loads(raw_line)
+            except Exception:
+                continue
+            if data.get("type") == "USER_INPUT":
+                # Stop before earlier turns once we already found a strong fallback candidate
+                if best_fallback:
+                    break
+                continue
+            if data.get("source") != "MODEL" or data.get("type") != "PLANNER_RESPONSE":
+                continue
+            content = (data.get("content") or "").strip()
+            if not content or _RE_COMPACT_TRUNCATED.search(content):
+                continue
+            clean_full = extract_final_chinese_response(content)
+            if not clean_full:
+                continue
+            p_ok = bool(prefix_key and prefix_key in clean_full[: max(240, len(prefix_key) + 120)])
+            s_ok = bool(suffix_key and suffix_key in clean_full[-max(240, len(suffix_key) + 120) :])
+            if p_ok and (s_ok or not suffix_key):
+                log.info(f"[Executor] Hydrated truncated transcript reply from transcript_full.jsonl ({len(compact_reply)} -> {len(clean_full)} chars)")
+                return clean_full
+            if (p_ok or s_ok) and len(clean_full) > len(best_fallback):
+                best_fallback = clean_full
+            elif not best_fallback and not data.get("tool_calls") and len(clean_full) > len(compact_reply):
+                best_fallback = clean_full
+
+        if best_fallback and len(best_fallback) > len(compact_reply):
+            log.info(f"[Executor] Hydrated truncated transcript reply via fallback from transcript_full.jsonl ({len(compact_reply)} -> {len(best_fallback)} chars)")
+            return best_fallback
+    except Exception as e:
+        log.warning(f"[Executor] Failed to hydrate truncated reply from transcript_full.jsonl: {e}")
+    return compact_reply
+
+
 def extract_final_response_from_transcript(transcript_path, initial_size=0):
     turn_lines, _, _ = parse_transcript_turn(transcript_path, initial_size)
-    return extract_final_response_from_turn_lines(turn_lines)
+    reply = extract_final_response_from_turn_lines(turn_lines)
+    if reply and _RE_COMPACT_TRUNCATED.search(reply):
+        return _hydrate_truncated_reply_from_full_transcript(transcript_path, reply)
+    return reply
 
 def is_transcript_turn_completed(transcript_path, initial_size=0):
     _, _, is_done = parse_transcript_turn(transcript_path, initial_size)
@@ -2177,6 +2251,11 @@ async def execute_antigravity(
                                             accumulated_text += tail_ev["content"]
                                             current_turn_text += tail_ev["content"]
                                 bg_tx_final = extract_final_response_from_turn_lines(bg_turn_lines)
+                                if bg_tx_final and _RE_COMPACT_TRUNCATED.search(bg_tx_final):
+                                    bg_tx_final = await loop.run_in_executor(
+                                        None,
+                                        lambda: _hydrate_truncated_reply_from_full_transcript(tx_for_bg, bg_tx_final),
+                                    )
                                 if bg_tx_final or current_turn_text.strip():
                                     bg_wait_tx_final_reply = bg_tx_final
                                     stream_result_response = current_turn_text.strip() or bg_tx_final
@@ -2769,7 +2848,14 @@ async def execute_antigravity(
             if typesafe_blocked_info:
                 pass
             elif bg_wait_tx_final_reply and (
-                not current_turn_text.strip() or len(bg_wait_tx_final_reply) >= len(current_turn_text.strip())
+                not current_turn_text.strip()
+                or (
+                    len(bg_wait_tx_final_reply) >= len(current_turn_text.strip())
+                    and not (
+                        _RE_COMPACT_TRUNCATED.search(bg_wait_tx_final_reply)
+                        and not _RE_COMPACT_TRUNCATED.search(current_turn_text)
+                    )
+                )
             ):
                 final_reply = bg_wait_tx_final_reply.strip()
             elif current_turn_text and current_turn_text.strip():

@@ -1,0 +1,16 @@
+{
+  "id": "macos_desktop_tools",
+  "name": "🖥️ macOS 与 Antigravity 桌面端效率工具",
+  "version": "1.0.0",
+  "author": "Antigravity",
+  "description": "提供 macOS 桌面端远程截屏(/screen)、剪贴板桥接(/clip)、窗口唤醒(/focus)、防休眠(/awake)、原生通知(/macnotify)、主机健康与低磁盘预警(/machealth)及桌面会话完成自动推送",
+  "commands": [
+    "/screen",
+    "/clip",
+    "/focus",
+    "/awake",
+    "/macnotify",
+    "/machealth"
+  ],
+  "enabled": true
+}
