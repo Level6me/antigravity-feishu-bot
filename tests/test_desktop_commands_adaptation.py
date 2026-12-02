@@ -558,9 +558,11 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
 
         ws_root = os.path.join(self.tmp.name, "root_ws")
         proj_a = os.path.join(ws_root, "proj_a")
+        noise_dir = os.path.join(ws_root, "Downloads_noise")
         proj_desk = os.path.join(self.tmp.name, "elsewhere", "mac_desk_app")
         proj_feishu_new = os.path.join(ws_root, "feishu_created_app")
         os.makedirs(proj_a, exist_ok=True)
+        os.makedirs(noise_dir, exist_ok=True)
         os.makedirs(proj_desk, exist_ok=True)
         os.makedirs(proj_feishu_new, exist_ok=True)
 
@@ -576,15 +578,17 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
                 },
             }, f)
 
-        # 1. Desktop -> Feishu: `/project` discovers official Antigravity 2.0 project & shows 🖥️ badge
+        # 1. Desktop -> Feishu: `/project` uses desktop project registry directly (no ws_root noise dirs)
         with patch.dict(os.environ, self._desktop_env(), clear=True):
             d_projs = desktop_bridge.list_desktop_projects()
             self.assertEqual([p["id"] for p in d_projs], ["pid-desk-1"])
             self.assertEqual(desktop_bridge.resolve_desktop_project_id(proj_desk), "pid-desk-1")
 
-            card_desk = CardBuilder.build_dir_browser_card(proj_a, [], workspace_root=ws_root)
+            card_desk = CardBuilder.build_dir_browser_card(proj_desk, [], workspace_root=ws_root)
             s_desk = json.dumps(card_desk, ensure_ascii=False)
             self.assertIn("MacDeskApp", s_desk)
+            self.assertNotIn("Downloads_noise", s_desk)
+            self.assertIn("Antigravity 桌面端项目库", s_desk)
             self.assertIn("🖥️ 桌面端打开当前项目", s_desk)
             self.assertIn("open_project_in_desktop", s_desk)
 
@@ -606,12 +610,13 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
             self.assertEqual(reg2["id"], reg1["id"])
             self.assertEqual(desktop_bridge.resolve_desktop_project_id(proj_feishu_new), reg1["id"])
 
-        # 2. CLI mode: `/project` stays 100% isolated & register_project_in_desktop is skipped
+        # 2. CLI mode: `/project` keeps workspace_root directory scanning & skips desktop registration
         with patch.dict(os.environ, {"FEISHU_BOT_FLAVOR": "cli", "ANTIGRAVITY_CONFIG_DIR": self.cfg_dir}, clear=True):
             reg_cli = desktop_bridge.register_project_in_desktop(proj_a)
             self.assertTrue(reg_cli.get("skipped"))
             card_cli = CardBuilder.build_dir_browser_card(proj_a, [], workspace_root=ws_root)
             s_cli = json.dumps(card_cli, ensure_ascii=False)
+            self.assertIn("Downloads_noise", s_cli)
             self.assertNotIn("MacDeskApp", s_cli)
             self.assertNotIn("open_project_in_desktop", s_cli)
 

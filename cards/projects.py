@@ -38,10 +38,30 @@ def build_dir_browser_card(
     active_branch = _quick_git_branch(active_project_path) if (active_project_path and os.path.isdir(str(active_project_path))) else ""
     branch_badge = f"  ·  🌿 `{active_branch}`" if active_branch else ""
 
-    header_md = (
-        f"⚙️ **公共项目根目录**：`{proj_root}`\n"
-        f"📂 **当前活跃工作区**：`{active_project_path}`{branch_badge}"
-    )
+    desktop_mode = False
+    desktop_real_paths = set()
+    desktop_projects = []
+    try:
+        import config as _cfg
+        desktop_mode = _cfg.is_desktop_flavor()
+        if desktop_mode:
+            from utils.desktop_bridge import list_desktop_projects
+            desktop_projects = list_desktop_projects()
+            desktop_real_paths = {dp["real_path"] for dp in desktop_projects if dp.get("real_path")}
+    except Exception:
+        desktop_mode = False
+
+    if desktop_mode:
+        header_md = (
+            "🖥️ **项目列表来源**：Antigravity 桌面端项目库（与桌面端双向同步）\n"
+            f"📂 **当前活跃工作区**：`{active_project_path}`{branch_badge}\n"
+            f"⚙️ **新建/克隆默认目录**：`{proj_root}`"
+        )
+    else:
+        header_md = (
+            f"⚙️ **公共项目根目录**：`{proj_root}`\n"
+            f"📂 **当前活跃工作区**：`{active_project_path}`{branch_badge}"
+        )
     if notice:
         header_md += f"\n\n💡 {notice}"
     elements.append({"tag": "markdown", "content": header_md})
@@ -59,7 +79,7 @@ def build_dir_browser_card(
         },
         {
             "tag": "button",
-            "text": {"tag": "plain_text", "content": "🔼 收起路径框" if active_form == "root" else "⚙️ 设置根目录"},
+            "text": {"tag": "plain_text", "content": "🔼 收起路径框" if active_form == "root" else ("⚙️ 默认存放目录" if desktop_mode else "⚙️ 设置根目录")},
             "type": "default" if active_form != "root" else "primary",
             "value": {
                 "action": "toggle_project_form",
@@ -69,31 +89,20 @@ def build_dir_browser_card(
         },
     ]
 
-    desktop_mode = False
-    desktop_real_paths = set()
-    desktop_projects = []
-    try:
-        import config as _cfg
-        desktop_mode = _cfg.is_desktop_flavor()
-        if desktop_mode:
-            from utils.desktop_bridge import list_desktop_projects
-            desktop_projects = list_desktop_projects()
-            desktop_real_paths = {dp["real_path"] for dp in desktop_projects if dp.get("real_path")}
-            if active_project_path and os.path.isdir(str(active_project_path)):
-                top_actions.append({
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "🖥️ 桌面端打开当前项目"},
-                    "type": "default",
-                    "value": {"action": "open_project_in_desktop", "path": str(active_project_path)},
-                })
+    if desktop_mode:
+        if active_project_path and os.path.isdir(str(active_project_path)):
             top_actions.append({
                 "tag": "button",
-                "text": {"tag": "plain_text", "content": "💬 查看桌面会话"},
+                "text": {"tag": "plain_text", "content": "🖥️ 桌面端打开当前项目"},
                 "type": "default",
-                "value": {"action": "user_choice", "choice": "/desktop", "label": "查看桌面会话"},
+                "value": {"action": "open_project_in_desktop", "path": str(active_project_path)},
             })
-    except Exception:
-        desktop_mode = False
+        top_actions.append({
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": "💬 查看桌面会话"},
+            "type": "default",
+            "value": {"action": "user_choice", "choice": "/desktop", "label": "查看桌面会话"},
+        })
 
     elements.append({
         "tag": "action",
@@ -171,30 +180,11 @@ def build_dir_browser_card(
 
     elements.append({"tag": "hr"})
 
-    # 扫描项目根目录 proj_root 下的所有子文件夹，并将当前活跃项目与最近常用项目置顶
+    # 桌面端模式：直接沿用 Antigravity 桌面端项目库（不再扫描 proj_root 下的无关系统/用户目录）
+    # CLI 模式：保持原逻辑，扫描项目根目录 proj_root 下子目录 + recent_projects
     scanned_map = {}
-    try:
-        for name in os.listdir(proj_root):
-            if name.startswith('.') or name in ["venv", "downloads", "__pycache__", "node_modules"]:
-                continue
-            full_path = os.path.join(proj_root, name)
-            if ignored_projects and full_path in ignored_projects:
-                continue
-            if os.path.isdir(full_path):
-                scanned_map[full_path] = name
-    except Exception as e:
-        log.error(f"Failed to scan project root: {e}")
-
-    if recent_projects:
-        for p in recent_projects:
-            if ignored_projects and p in ignored_projects:
-                continue
-            if os.path.exists(p) and os.path.isdir(p) and p != "/" and p not in scanned_map:
-                scanned_map[p] = os.path.basename(p) or p
-
-    # 桌面端模式下自动合并 Antigravity 桌面端已纳管的项目目录（CLI 端完全不触发）
-    if desktop_mode and desktop_projects:
-        existing_reals = {os.path.realpath(k) for k in scanned_map.keys()}
+    if desktop_mode:
+        existing_reals = set()
         for dp in desktop_projects:
             dp_path = dp.get("path") or ""
             dp_real = dp.get("real_path") or ""
@@ -203,6 +193,36 @@ def build_dir_browser_card(
             if dp_real and dp_real not in existing_reals:
                 scanned_map[dp_path] = dp.get("name") or os.path.basename(dp_path) or dp_path
                 existing_reals.add(dp_real)
+        # 若当前活跃工作区是具体项目目录（非默认根目录）且尚未在桌面库中，也保留展示避免迷失
+        act_str = str(active_project_path or "").strip()
+        if (
+            act_str
+            and act_str not in ("默认", "Default", "/")
+            and os.path.isdir(act_str)
+            and os.path.realpath(act_str) != os.path.realpath(proj_root)
+            and os.path.realpath(act_str) not in existing_reals
+            and not (ignored_projects and act_str in ignored_projects)
+        ):
+            scanned_map[act_str] = os.path.basename(act_str) or act_str
+    else:
+        try:
+            for name in os.listdir(proj_root):
+                if name.startswith('.') or name in ["venv", "downloads", "__pycache__", "node_modules"]:
+                    continue
+                full_path = os.path.join(proj_root, name)
+                if ignored_projects and full_path in ignored_projects:
+                    continue
+                if os.path.isdir(full_path):
+                    scanned_map[full_path] = name
+        except Exception as e:
+            log.error(f"Failed to scan project root: {e}")
+
+        if recent_projects:
+            for p in recent_projects:
+                if ignored_projects and p in ignored_projects:
+                    continue
+                if os.path.exists(p) and os.path.isdir(p) and p != "/" and p not in scanned_map:
+                    scanned_map[p] = os.path.basename(p) or p
 
     recent_rank = {p: idx for idx, p in enumerate(recent_projects or [])}
 
@@ -224,9 +244,14 @@ def build_dir_browser_card(
         total_pages = max(1, (total_items + items_per_page - 1) // items_per_page)
         page = max(1, min(int(recent_page or 1), total_pages))
 
+        list_title = (
+            f"🖥️ **Antigravity 桌面端项目列表** (第 {page}/{total_pages} 页 · 共 {total_items} 个)："
+            if desktop_mode
+            else f"📁 **项目选择列表** (第 {page}/{total_pages} 页 · 共 {total_items} 个，常用置顶)："
+        )
         elements.append({
             "tag": "markdown",
-            "content": f"📁 **项目选择列表** (第 {page}/{total_pages} 页 · 共 {total_items} 个，常用置顶)："
+            "content": list_title
         })
 
         start_idx = (page - 1) * items_per_page
@@ -337,9 +362,14 @@ def build_dir_browser_card(
                 "actions": page_actions
             })
     else:
+        empty_tip = (
+            "📭 *当前 Antigravity 桌面端尚未添加任何项目，请点击上方「➕ 新建 / 克隆项目」输入项目名、Git 仓库地址或已有本地目录即可添加并同步至桌面端！*"
+            if desktop_mode
+            else "📭 *当前没有可用的项目，请点击上方「➕ 新建 / 克隆项目」创建！*"
+        )
         elements.append({
             "tag": "markdown",
-            "content": "📭 *当前没有可用的项目，请点击上方「➕ 新建 / 克隆项目」创建！*"
+            "content": empty_tip
         })
 
     elements.append(create_footer())
