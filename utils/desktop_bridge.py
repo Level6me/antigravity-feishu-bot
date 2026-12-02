@@ -320,6 +320,16 @@ _IGNORED_SCAN_DIR_NAMES = frozenset({
 })
 
 
+def _path_identity_key(path: str) -> Any:
+    """Return a filesystem-level unique key (dev, inode) so case-insensitive APFS aliases
+    (e.g. `~/github` vs `~/GitHub`) and symlinks are reliably deduplicated."""
+    try:
+        st = os.stat(path)
+        return (st.st_dev, st.st_ino)
+    except Exception:
+        return os.path.normcase(os.path.realpath(os.path.abspath(os.path.expanduser(path))))
+
+
 def _is_noise_workspace_path(path: str) -> bool:
     if not path or not os.path.isdir(path):
         return True
@@ -332,8 +342,11 @@ def _is_noise_workspace_path(path: str) -> bool:
         return True
     if os.path.dirname(real_p) == home_real and os.path.basename(real_p) in _NOISE_HOME_SUBDIRS:
         return True
-    in_user_home = real_p.startswith(home_real + "/")
+    if real_p.startswith(home_real + "/"):
+        return False
     blocked_prefixes = (
+        "/tmp",
+        "/private/tmp",
         "/var/folders",
         "/private/var/folders",
         "/System",
@@ -345,8 +358,6 @@ def _is_noise_workspace_path(path: str) -> bool:
         "/proc",
         "/sys",
     )
-    if not in_user_home:
-        blocked_prefixes = ("/tmp", "/private/tmp") + blocked_prefixes
     for pref in blocked_prefixes:
         if real_p == pref or real_p.startswith(pref + "/"):
             return True
@@ -415,6 +426,7 @@ def discover_desktop_candidate_projects(
 
     excluded = set(exclude_real_paths or ())
     seen_real: set[str] = set(excluded)
+    seen_ids: set[Any] = {_path_identity_key(p) for p in excluded if p}
     candidates: List[Dict[str, Any]] = []
 
     # 1. Recent concrete workspaces from Antigravity Desktop conversation_summaries.db
@@ -451,9 +463,11 @@ def discover_desktop_candidate_projects(
                     if _is_noise_workspace_path(abs_p):
                         continue
                     real_p = os.path.realpath(abs_p)
-                    if real_p in seen_real:
+                    pid_key = _path_identity_key(abs_p)
+                    if real_p in seen_real or pid_key in seen_ids:
                         continue
                     seen_real.add(real_p)
+                    seen_ids.add(pid_key)
                     candidates.append({
                         "name": os.path.basename(abs_p) or abs_p,
                         "path": abs_p,
@@ -474,8 +488,9 @@ def discover_desktop_candidate_projects(
     # 2. Local code repositories under clean code roots (never scan `~` directly)
     home_dir = os.path.abspath(os.path.expanduser("~"))
     home_real = os.path.realpath(home_dir)
+    home_id = _path_identity_key(home_dir)
     code_roots: List[str] = []
-    seen_roots: set[str] = set()
+    seen_roots: set[Any] = set()
 
     def _add_code_root(r: str) -> None:
         if not r:
@@ -484,9 +499,10 @@ def discover_desktop_candidate_projects(
         if not os.path.isdir(abs_r):
             return
         real_r = os.path.realpath(abs_r)
-        if real_r in ("/", home_real) or real_r in seen_roots:
+        rid = _path_identity_key(abs_r)
+        if real_r in ("/", home_real) or rid == home_id or rid in seen_roots:
             return
-        seen_roots.add(real_r)
+        seen_roots.add(rid)
         code_roots.append(abs_r)
 
     if workspace_root:
@@ -509,9 +525,11 @@ def discover_desktop_candidate_projects(
             if not _looks_like_code_project(full_p):
                 continue
             real_p = os.path.realpath(full_p)
-            if real_p in seen_real:
+            pid_key = _path_identity_key(full_p)
+            if real_p in seen_real or pid_key in seen_ids:
                 continue
             seen_real.add(real_p)
+            seen_ids.add(pid_key)
             try:
                 mtime = os.path.getmtime(full_p)
             except Exception:
