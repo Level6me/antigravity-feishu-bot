@@ -55,26 +55,43 @@ FEATURED_REMOTE_PLUGINS = [
 def build_plugin_panel_card(plugin_list: list, active_tab: str = "installed", active_form: str = "", notice: str = "") -> dict:
     """Build interactive card displaying installed plugins or plugin store sources with inline forms."""
     is_installed = active_tab == "installed"
-    tab_actions = [
-        {
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": f"{'▶ ' if is_installed else ''}📦 已安装插件 ({len(plugin_list)})"},
-            "type": "primary" if is_installed else "default",
-            "value": {"action": "switch_plugin_tab", "tab": "installed"}
-        },
-        {
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": f"{'▶ ' if not is_installed else ''}🏪 插件源与商店"},
-            "type": "primary" if not is_installed else "default",
-            "value": {"action": "switch_plugin_tab", "tab": "sources"}
-        }
-    ]
-
     elements = [
         {
-            "tag": "action",
-            "layout": "flow",
-            "actions": tab_actions
+            "tag": "column_set",
+            "flex_mode": "bisect",
+            "horizontal_spacing": "small",
+            "columns": [
+                {
+                    "tag": "column",
+                    "width": "weighted",
+                    "weight": 1,
+                    "elements": [
+                        {
+                            "tag": "button",
+                            "text": {"tag": "plain_text", "content": f"已安装({len(plugin_list)})"},
+                            "type": "primary" if is_installed else "default",
+                            "size": "small",
+                            "width": "fill",
+                            "value": {"action": "switch_plugin_tab", "tab": "installed"}
+                        }
+                    ],
+                },
+                {
+                    "tag": "column",
+                    "width": "weighted",
+                    "weight": 1,
+                    "elements": [
+                        {
+                            "tag": "button",
+                            "text": {"tag": "plain_text", "content": "🏪 插件商店"},
+                            "type": "primary" if not is_installed else "default",
+                            "size": "small",
+                            "width": "fill",
+                            "value": {"action": "switch_plugin_tab", "tab": "sources"}
+                        }
+                    ],
+                },
+            ],
         },
     ]
     if notice:
@@ -85,7 +102,7 @@ def build_plugin_panel_card(plugin_list: list, active_tab: str = "installed", ac
         if not plugin_list:
             elements.append({
                 "tag": "markdown",
-                "content": "⚠️ *当前 `plugins/` 目录下暂无安装的插件。切换到【🏪 插件源与商店】Tab 或展开下方输入框即可一键安装扩展能力。*"
+                "content": "⚠️ *暂无已安装插件，可切换到「🏪 插件商店」或展开下方 URL 安装。*"
             })
         else:
             for p in plugin_list:
@@ -95,55 +112,92 @@ def build_plugin_panel_card(plugin_list: list, active_tab: str = "installed", ac
                 cmds = p.get("commands", [])
                 cmd_str = ", ".join([f"`{c}`" for c in cmds]) if cmds else "无专属指令"
                 enabled = p.get("enabled", True)
-                status_tag = "🟢 已激活" if enabled else "⚪ 已禁用"
+                status_tag = "🟢 启用" if enabled else "⚪ 禁用"
 
                 elements.append({
                     "tag": "markdown",
-                    "content": f"**{name}** (`{pid}` v{version})\n"
-                               f"• **运行状态**：{status_tag}\n"
-                               f"• **注册指令**：{cmd_str}"
+                    "content": f"**{name}** (`{pid}` v{version}) · {status_tag}\n"
+                               f"<font color='grey'>指令：{cmd_str}</font>"
                 })
                 elements.append({
-                    "tag": "action",
-                    "layout": "flow",
-                    "actions": [
+                    "tag": "column_set",
+                    "flex_mode": "bisect",
+                    "horizontal_spacing": "small",
+                    "columns": [
                         {
-                            "tag": "button",
-                            "text": {"tag": "plain_text", "content": "🔄 检查更新"},
-                            "type": "default",
-                            "value": {"action": "update_plugin", "plugin_id": pid}
+                            "tag": "column",
+                            "width": "weighted",
+                            "weight": 1,
+                            "elements": [
+                                {
+                                    "tag": "button",
+                                    "text": {"tag": "plain_text", "content": "🔄 更新"},
+                                    "type": "default",
+                                    "size": "small",
+                                    "width": "fill",
+                                    "value": {"action": "update_plugin", "plugin_id": pid}
+                                }
+                            ],
                         },
                         {
-                            "tag": "button",
-                            "text": {"tag": "plain_text", "content": "🗑️ 物理卸载"},
-                            "type": "danger",
-                            "confirm": {
-                                "title": {"tag": "plain_text", "content": "确认卸载插件"},
-                                "text": {"tag": "plain_text", "content": f"确定要卸载插件「{name}」吗？"}
-                            },
-                            "value": {"action": "uninstall_plugin", "plugin_id": pid}
-                        }
-                    ]
+                            "tag": "column",
+                            "width": "weighted",
+                            "weight": 1,
+                            "elements": [
+                                {
+                                    "tag": "button",
+                                    "text": {"tag": "plain_text", "content": "🗑️ 卸载"},
+                                    "type": "danger",
+                                    "size": "small",
+                                    "width": "fill",
+                                    "confirm": {
+                                        "title": {"tag": "plain_text", "content": "确认卸载插件"},
+                                        "text": {"tag": "plain_text", "content": f"确定要卸载插件「{name}」吗？"}
+                                    },
+                                    "value": {"action": "uninstall_plugin", "plugin_id": pid}
+                                }
+                            ],
+                        },
+                    ],
                 })
                 elements.append({"tag": "hr"})
 
         elements.append({
-            "tag": "action",
-            "layout": "flow",
-            "actions": [
+            "tag": "column_set",
+            "flex_mode": "bisect",
+            "horizontal_spacing": "small",
+            "columns": [
                 {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "🔼 收起安装框" if active_form == "install" else "📥 从 GitHub URL 安装插件"},
-                    "type": "primary" if active_form != "install" else "default",
-                    "value": {"action": "toggle_plugin_form", "tab": "installed", "form": "" if active_form == "install" else "install"}
+                    "tag": "column",
+                    "width": "weighted",
+                    "weight": 1,
+                    "elements": [
+                        {
+                            "tag": "button",
+                            "text": {"tag": "plain_text", "content": "🔼 收起安装" if active_form == "install" else "📥 URL 安装"},
+                            "type": "primary" if active_form != "install" else "default",
+                            "size": "small",
+                            "width": "fill",
+                            "value": {"action": "toggle_plugin_form", "tab": "installed", "form": "" if active_form == "install" else "install"}
+                        }
+                    ],
                 },
                 {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "🔄 热重载插件库 (Reload)"},
-                    "type": "default",
-                    "value": {"action": "reload_plugins"}
-                }
-            ]
+                    "tag": "column",
+                    "width": "weighted",
+                    "weight": 1,
+                    "elements": [
+                        {
+                            "tag": "button",
+                            "text": {"tag": "plain_text", "content": "🔄 热重载"},
+                            "type": "default",
+                            "size": "small",
+                            "width": "fill",
+                            "value": {"action": "reload_plugins"}
+                        }
+                    ],
+                },
+            ],
         })
 
         if active_form == "install":

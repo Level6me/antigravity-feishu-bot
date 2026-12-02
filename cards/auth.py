@@ -295,34 +295,34 @@ def build_user_panel_card(sessions, page=1, page_size=6):
         if role == "pending":
             row_actions.append({
                 "tag": "button", "text": {"tag": "plain_text", "content": "✅ 通过"},
-                "type": "primary",
+                "type": "primary", "size": "small",
                 "value": {"action": "auth_approve", "chat_id": sess.get("chat_id", ""), "tier": "basic"},
             })
             row_actions.append({
                 "tag": "button", "text": {"tag": "plain_text", "content": "❌ 拒绝"},
-                "type": "default",
+                "type": "default", "size": "small",
                 "value": {"action": "auth_deny", "chat_id": sess.get("chat_id", "")},
             })
         elif role == "user":
             row_actions.append({
-                "tag": "button", "text": {"tag": "plain_text", "content": "撤销"},
-                "type": "default",
-                "value": {"action": "user_action", "op": "revoke", "chat_id": sess.get("chat_id", "")},
-            })
-            row_actions.append({
                 "tag": "button", "text": {"tag": "plain_text", "content": "编辑"},
-                "type": "primary",
+                "type": "primary", "size": "small",
                 "value": {"action": "user_edit", "chat_id": sess.get("chat_id", "")},
             })
             row_actions.append({
-                "tag": "button", "text": {"tag": "plain_text", "content": "🚫 拉黑"},
-                "type": "danger",
+                "tag": "button", "text": {"tag": "plain_text", "content": "撤销"},
+                "type": "default", "size": "small",
+                "value": {"action": "user_action", "op": "revoke", "chat_id": sess.get("chat_id", "")},
+            })
+            row_actions.append({
+                "tag": "button", "text": {"tag": "plain_text", "content": "拉黑"},
+                "type": "danger", "size": "small",
                 "value": {"action": "auth_ban", "chat_id": sess.get("chat_id", "")},
             })
         elif role == "banned":
             row_actions.append({
-                "tag": "button", "text": {"tag": "plain_text", "content": "解除拉黑"},
-                "type": "default",
+                "tag": "button", "text": {"tag": "plain_text", "content": "解禁"},
+                "type": "default", "size": "small",
                 "value": {"action": "user_action", "op": "unban", "chat_id": sess.get("chat_id", "")},
             })
 

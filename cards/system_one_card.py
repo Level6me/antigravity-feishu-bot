@@ -1,7 +1,7 @@
 """Card builders: TypeSafe AI (System One Jev) interactive configuration."""
 
-from typing import Optional, Dict, Any
-from cards.common import create_footer, as_card_v2
+from typing import Any, Dict, List, Optional
+from cards.common import as_card_v2, build_collapsible_panel, create_footer
 
 
 @as_card_v2
@@ -48,149 +48,63 @@ def build_typesafe_config_card(
     auto_mode_text = "⚡️ 自动调度 (Low/Med/High)" if current_auto_mode else "锁定手动模式"
 
     content_lines = [
-        "⚡ **System One (Jev) 决策网关控制中心**\n",
-        f"• **网关状态**: {status_badge}",
-        f"• **决策级别**: ⚡️ {cur_tier_display}",
-        f"• **模式自适应**: {auto_mode_text}",
-        f"• **主导模型**: `{model or 'jev-latest'}`",
-        f"• **API Key**: `{masked_key}`",
-        f"• **网关开关**: {switch_text}",
-        f"• **服务端点**: {endpoint_text}",
+        f"• **状态**：{status_badge} · **级别**：{cur_tier_display}",
+        f"• **自适应**：{auto_mode_text} · **模型**：`{model or 'jev-latest'}`",
+        f"• **Key**：`{masked_key}` · **端点**：{endpoint_text}",
     ]
 
     if notice:
-        content_lines.append(f"\n✅ **配置通知**: {notice}")
+        content_lines.append(f"\n✅ {notice}")
     elif test_result:
-        status_text = "🟢 连通正常 (OK)" if test_result.get("status") == "ok" else "🔴 连接异常 (FAIL)"
-        content_lines.append(f"\n📡 **连通性测试结果 ({status_text})：**")
-        if "latency_ms" in test_result:
-            content_lines.append(f"• 端到端延迟：`{test_result['latency_ms']} ms`")
-        content_lines.append(f"• 返回信息：{test_result.get('message', '')}")
+        status_text = "🟢 连通正常" if test_result.get("status") == "ok" else "🔴 连接异常"
+        lat = f" (`{test_result['latency_ms']} ms`)" if "latency_ms" in test_result else ""
+        content_lines.append(f"\n📡 **连通测试**：{status_text}{lat} — {test_result.get('message', '')}")
     else:
-        content_lines.append(f"\n💡 **运行说明**: {mode_desc}")
+        content_lines.append(f"\n<font color='grey'>{mode_desc}</font>")
 
-    elements = [
+    def _ts_btn(label: str, value: Dict[str, Any], btn_type: str = "default", confirm: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        b: Dict[str, Any] = {
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": label},
+            "type": btn_type,
+            "size": "small",
+            "width": "fill",
+            "value": value,
+        }
+        if confirm:
+            b["confirm"] = confirm
+        return {"tag": "column", "width": "weighted", "weight": 1, "elements": [b]}
+
+    adv_elements: List[Dict[str, Any]] = [
         {
-            "tag": "markdown",
-            "content": "\n".join(content_lines)
-        },
-        {"tag": "hr"},
-        {
-            "tag": "markdown",
-            "content": "⚡ **核心功能与决策调度**："
-        },
-        {
-            "tag": "action",
-            "layout": "bisect",
-            "actions": [
-                {
-                    "tag": "button",
-                    "text": {
-                        "tag": "plain_text",
-                        "content": "⚡ 自适应：已开启" if current_auto_mode else "⚡ 自适应：已关闭"
-                    },
-                    "type": "primary" if current_auto_mode else "default",
-                    "value": {"action": "toggle_typesafe_auto_mode"}
-                },
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "📡 连通性测试 (Ping)"},
-                    "type": "default",
-                    "value": {"action": "test_typesafe_ping"}
-                }
-            ]
-        },
-        {
-            "tag": "action",
-            "layout": "flow",
-            "actions": [
-                {
-                    "tag": "button",
-                    "text": {
-                        "tag": "plain_text",
-                        "content": "✓ decision-preview" if model == "decision-model-preview" else "切为阿里 decision-preview"
-                    },
-                    "type": "primary" if model == "decision-model-preview" else "default",
-                    "value": {"action": "set_typesafe_model", "model": "decision-model-preview"}
-                },
-                {
-                    "tag": "button",
-                    "text": {
-                        "tag": "plain_text",
-                        "content": "✓ jev-latest" if model == "jev-latest" else "切为 jev-latest"
-                    },
-                    "type": "primary" if model == "jev-latest" else "default",
-                    "value": {"action": "set_typesafe_model", "model": "jev-latest"}
-                },
-                {
-                    "tag": "button",
-                    "text": {
-                        "tag": "plain_text",
-                        "content": "✓ jev-1.13.0" if model == "jev-1.13.0" else "切为 jev-1.13.0"
-                    },
-                    "type": "primary" if model == "jev-1.13.0" else "default",
-                    "value": {"action": "set_typesafe_model", "model": "jev-1.13.0"}
-                },
-            ]
-        },
-        {
-            "tag": "action",
-            "layout": "flow",
-            "actions": [
-                {
-                    "tag": "button",
-                    "text": {
-                        "tag": "plain_text",
-                        "content": "🎛️ 决策级别配置与说明 →"
-                    },
-                    "type": "default",
-                    "value": {"action": "open_typesafe_tier_menu"}
-                }
-            ]
-        },
-        {"tag": "hr"},
-        {
-            "tag": "markdown",
-            "content": "⚙️ **系统配置**："
-        },
-        {
-            "tag": "action",
-            "layout": "flow",
-            "actions": [
-                {
-                    "tag": "button",
-                    "text": {
-                        "tag": "plain_text",
-                        "content": "🔼 收起凭据表单" if show_credentials_form else "🔐 无痕配置 Key / 端点 / 模型",
-                    },
-                    "type": "primary" if not show_credentials_form else "default",
-                    "value": {"action": "toggle_typesafe_form", "show": not show_credentials_form}
-                },
-                {
-                    "tag": "button",
-                    "text": {
-                        "tag": "plain_text",
-                        "content": "🛑 停用网关" if enabled else "🟢 启用网关"
-                    },
-                    "type": "default" if enabled else "primary",
-                    "value": {"action": "toggle_typesafe_enabled"}
-                },
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "🗑️ 清除 Key"},
-                    "type": "danger",
-                    "confirm": {
+            "tag": "column_set",
+            "flex_mode": "trisect",
+            "horizontal_spacing": "small",
+            "columns": [
+                _ts_btn(
+                    "🔼 收起凭据" if show_credentials_form else "🔐 配置凭据",
+                    {"action": "toggle_typesafe_form", "show": not show_credentials_form},
+                    "primary" if not show_credentials_form else "default",
+                ),
+                _ts_btn(
+                    "🛑 停用网关" if enabled else "🟢 启用网关",
+                    {"action": "toggle_typesafe_enabled"},
+                    "default" if enabled else "primary",
+                ),
+                _ts_btn(
+                    "🗑️ 清除 Key",
+                    {"action": "clear_typesafe_key"},
+                    "danger",
+                    confirm={
                         "title": {"tag": "plain_text", "content": "确认清除 API Key"},
-                        "text": {"tag": "plain_text", "content": "清除后网关将自动切换至本地启发式规则兜底模式，确定继续吗？"}
+                        "text": {"tag": "plain_text", "content": "清除后网关将自动切换至本地启发式规则兜底模式，确定继续吗？"},
                     },
-                    "value": {"action": "clear_typesafe_key"}
-                }
-            ]
-        },
+                ),
+            ],
+        }
     ]
-
     if show_credentials_form:
-        elements.append({
+        adv_elements.append({
             "tag": "form",
             "name": "typesafe_cred_form",
             "elements": [
@@ -236,6 +150,36 @@ def build_typesafe_config_card(
                 },
             ],
         })
+
+    elements = [
+        {"tag": "markdown", "content": "\n".join(content_lines)},
+        {"tag": "hr"},
+        {
+            "tag": "column_set",
+            "flex_mode": "trisect",
+            "horizontal_spacing": "small",
+            "columns": [
+                _ts_btn("⚡ 自适应: 开" if current_auto_mode else "⚡ 自适应: 关", {"action": "toggle_typesafe_auto_mode"}, "primary" if current_auto_mode else "default"),
+                _ts_btn("📡 连通测试", {"action": "test_typesafe_ping"}),
+                _ts_btn("🎛️ 级别设置", {"action": "open_typesafe_tier_menu"}),
+            ],
+        },
+        {
+            "tag": "column_set",
+            "flex_mode": "trisect",
+            "horizontal_spacing": "small",
+            "columns": [
+                _ts_btn("✓ decision" if model == "decision-model-preview" else "decision", {"action": "set_typesafe_model", "model": "decision-model-preview"}, "primary" if model == "decision-model-preview" else "default"),
+                _ts_btn("✓ jev-latest" if model == "jev-latest" else "jev-latest", {"action": "set_typesafe_model", "model": "jev-latest"}, "primary" if model == "jev-latest" else "default"),
+                _ts_btn("✓ jev-1.13" if model == "jev-1.13.0" else "jev-1.13", {"action": "set_typesafe_model", "model": "jev-1.13.0"}, "primary" if model == "jev-1.13.0" else "default"),
+            ],
+        },
+        build_collapsible_panel(
+            f"⚙️ 高级配置（网关: {'开' if enabled else '关'} · Key: {masked_key}）",
+            adv_elements,
+            expanded=bool(show_credentials_form),
+        ),
+    ]
 
     elements.append(create_footer())
 

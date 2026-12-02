@@ -89,61 +89,48 @@ def build_mcp_panel_card(
     if error_msg or notice or needs_session_reload:
         elements.append({"tag": "hr"})
 
-    # 3. Top navigation bar
-    nav_actions: List[Dict[str, Any]] = [
-        {
+    def _mcp_btn(label: str, value: Dict[str, Any], btn_type: str = "default", confirm: Optional[Dict[str, Any]] = None, width: str = "fill", weight: int = 1, auto: bool = False) -> Dict[str, Any]:
+        b: Dict[str, Any] = {
             "tag": "button",
-            "text": {
-                "tag": "plain_text",
-                "content": f"{'▶ ' if is_list_tab else ''}📦 已配置服务 ({total_cnt})",
-            },
-            "type": "primary" if is_list_tab else "default",
-            "value": {"action": "mcp_tab", "tab": "list", "filter": filter_status, "page": 1},
-        },
-        {
-            "tag": "button",
-            "text": {
-                "tag": "plain_text",
-                "content": f"{'▶ ' if not is_list_tab else ''}➕ 添加服务",
-            },
-            "type": "primary" if not is_list_tab else "default",
-            "value": {"action": "mcp_tab", "tab": "add", "filter": filter_status, "page": page},
-        },
-        {
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": "🔄 刷新"},
-            "type": "default",
-            "value": {"action": "mcp_refresh", "tab": active_tab, "filter": filter_status, "page": page},
-        },
-    ]
-    elements.append({"tag": "action", "layout": "flow", "actions": nav_actions})
+            "text": {"tag": "plain_text", "content": label},
+            "type": btn_type,
+            "size": "small",
+            "width": width,
+            "value": value,
+        }
+        if confirm:
+            b["confirm"] = confirm
+        if auto:
+            return {"tag": "column", "width": "auto", "elements": [b]}
+        return {"tag": "column", "width": "weighted", "weight": weight, "elements": [b]}
+
+    # 3. Single-row compact navigation bar
+    elements.append({
+        "tag": "column_set",
+        "flex_mode": "none",
+        "horizontal_spacing": "small",
+        "columns": [
+            _mcp_btn(f"服务({total_cnt})", {"action": "mcp_tab", "tab": "list", "filter": filter_status, "page": 1}, "primary" if is_list_tab else "default", weight=3),
+            _mcp_btn("➕ 添加服务", {"action": "mcp_tab", "tab": "add", "filter": filter_status, "page": page}, "primary" if not is_list_tab else "default", weight=3),
+            _mcp_btn("🔄", {"action": "mcp_refresh", "tab": active_tab, "filter": filter_status, "page": page}, width="default", auto=True),
+        ],
+    })
     elements.append({"tag": "hr"})
 
     # 4. Tab body
     if is_list_tab:
-        # Filter bar
+        # Single-row compact filter bar
         f_norm = filter_status if filter_status in ("all", "enabled", "disabled") else "all"
-        filter_actions = [
-            {
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": f"{'● ' if f_norm == 'all' else ''}全部 ({total_cnt})"},
-                "type": "primary" if f_norm == "all" else "default",
-                "value": {"action": "mcp_filter", "filter": "all"},
-            },
-            {
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": f"{'● ' if f_norm == 'enabled' else ''}🟢 已启用 ({enabled_cnt})"},
-                "type": "primary" if f_norm == "enabled" else "default",
-                "value": {"action": "mcp_filter", "filter": "enabled"},
-            },
-            {
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": f"{'● ' if f_norm == 'disabled' else ''}⚪ 已禁用 ({disabled_cnt})"},
-                "type": "primary" if f_norm == "disabled" else "default",
-                "value": {"action": "mcp_filter", "filter": "disabled"},
-            },
-        ]
-        elements.append({"tag": "action", "layout": "flow", "actions": filter_actions})
+        elements.append({
+            "tag": "column_set",
+            "flex_mode": "trisect",
+            "horizontal_spacing": "small",
+            "columns": [
+                _mcp_btn(f"全部({total_cnt})", {"action": "mcp_filter", "filter": "all"}, "primary" if f_norm == "all" else "default"),
+                _mcp_btn(f"启用({enabled_cnt})", {"action": "mcp_filter", "filter": "enabled"}, "primary" if f_norm == "enabled" else "default"),
+                _mcp_btn(f"禁用({disabled_cnt})", {"action": "mcp_filter", "filter": "disabled"}, "primary" if f_norm == "disabled" else "default"),
+            ],
+        })
 
         if f_norm == "enabled":
             filtered = [s for s in all_servers if s.get("enabled", True)]
@@ -158,11 +145,9 @@ def build_mcp_panel_card(
 
         if not page_items:
             empty_hint = (
-                "当前尚未配置任何 MCP 服务。\n\n"
-                "👉 点击上方 **【➕ 添加服务】** 可一键安装常用官方模板或通过表单添加，也可直接发送：\n"
-                "`/mcp add <名称> <命令或URL> [参数...]`"
+                "暂无已配置 MCP 服务，可点击上方「➕ 添加服务」一键安装模板或表单添加。"
                 if total_cnt == 0
-                else "当前筛选条件下没有匹配的 MCP 服务。"
+                else "当前筛选条件下暂无匹配的 MCP 服务。"
             )
             elements.append({"tag": "markdown", "content": f"ℹ️ *{empty_hint}*"})
         else:
@@ -175,17 +160,17 @@ def build_mcp_panel_card(
                 header_keys = list(srv.get("header_keys") or [])
 
                 t_badge = "🌐 `http`" if transport == "http" else "⚡ `stdio`"
-                s_badge = "🟢 已启用" if enabled else "⚪ 已禁用"
+                s_badge = "🟢 启用" if enabled else "⚪ 禁用"
                 extra_bits: List[str] = []
                 if env_keys:
-                    extra_bits.append(f"Env: {len(env_keys)} 项")
+                    extra_bits.append(f"Env:{len(env_keys)}")
                 if header_keys:
-                    extra_bits.append(f"Header: {len(header_keys)} 项")
-                extra_str = f"  |  {' · '.join(extra_bits)}" if extra_bits else ""
+                    extra_bits.append(f"Header:{len(header_keys)}")
+                extra_str = f" · {' / '.join(extra_bits)}" if extra_bits else ""
 
                 md_lines = [
-                    f"**{idx}. `{name}`**  {t_badge}  ·  {s_badge}{extra_str}",
-                    f"• 目标：`{_truncate(target, 120)}`",
+                    f"**{idx}. `{name}`** {t_badge} · {s_badge}{extra_str}",
+                    f"<font color='grey'>{_truncate(target, 100)}</font>",
                 ]
 
                 is_expanded = bool(expanded_name and expanded_name == name)
@@ -194,61 +179,61 @@ def build_mcp_panel_card(
                         args_str = " ".join(str(a) for a in srv["args"])
                         md_lines.append(f"• 参数：`{_truncate(args_str, 180)}`")
                     if env_keys:
-                        md_lines.append(f"• 环境变量键名：`{', '.join(env_keys)}`（值已隐藏脱敏）")
+                        md_lines.append(f"• 环境变量：`{', '.join(env_keys)}`（值已脱敏）")
                     if header_keys:
-                        md_lines.append(f"• HTTP Header 键名：`{', '.join(header_keys)}`（值已隐藏脱敏）")
-                    md_lines.append(
-                        f"• CLI 快捷操作：`/mcp {'disable' if enabled else 'enable'} {name}` | `/mcp remove {name}`"
-                    )
+                        md_lines.append(f"• HTTP Header：`{', '.join(header_keys)}`（值已脱敏）")
 
                 elements.append({"tag": "markdown", "content": "\n".join(md_lines)})
 
-                row_actions: List[Dict[str, Any]] = []
+                item_cols: List[Dict[str, Any]] = []
                 if is_admin_user:
-                    row_actions.append({
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": "⏸️ 禁用" if enabled else "▶️ 启用"},
-                        "type": "default" if enabled else "primary",
-                        "value": {
-                            "action": "mcp_toggle",
-                            "name": name,
-                            "enable": not enabled,
-                            "filter": f_norm,
-                            "page": cur_page,
-                        },
-                    })
-                row_actions.append({
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "🔼 收起详情" if is_expanded else "🔍 详情"},
-                    "type": "default",
-                    "value": {
-                        "action": "mcp_detail",
-                        "name": "" if is_expanded else name,
-                        "filter": f_norm,
-                        "page": cur_page,
-                    },
-                })
-                if is_admin_user:
-                    row_actions.append({
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": "🗑️ 移除"},
-                        "type": "danger",
-                        "confirm": {
-                            "title": {"tag": "plain_text", "content": f"确认移除 MCP 服务「{name}」？"},
-                            "text": {
-                                "tag": "plain_text",
-                                "content": "移除后该服务配置将从 agy 中删除，如有需要可随时重新添加。",
+                    item_cols.append(
+                        _mcp_btn(
+                            "⏸️ 禁用" if enabled else "▶️ 启用",
+                            {
+                                "action": "mcp_toggle",
+                                "name": name,
+                                "enable": not enabled,
+                                "filter": f_norm,
+                                "page": cur_page,
                             },
-                        },
-                        "value": {
-                            "action": "mcp_remove",
-                            "name": name,
+                            "default" if enabled else "primary",
+                        )
+                    )
+                item_cols.append(
+                    _mcp_btn(
+                        "🔼 收起" if is_expanded else "📄 详情",
+                        {
+                            "action": "mcp_detail",
+                            "name": "" if is_expanded else name,
                             "filter": f_norm,
                             "page": cur_page,
                         },
-                    })
-
-                elements.append({"tag": "action", "layout": "flow", "actions": row_actions})
+                    )
+                )
+                if is_admin_user:
+                    item_cols.append(
+                        _mcp_btn(
+                            "🗑️ 移除",
+                            {
+                                "action": "mcp_remove",
+                                "name": name,
+                                "filter": f_norm,
+                                "page": cur_page,
+                            },
+                            btn_type="danger",
+                            confirm={
+                                "title": {"tag": "plain_text", "content": f"确认移除 MCP 服务「{name}」？"},
+                                "text": {"tag": "plain_text", "content": "移除后该服务配置将从 agy 中删除，如有需要可随时重新添加。"},
+                            },
+                        )
+                    )
+                elements.append({
+                    "tag": "column_set",
+                    "flex_mode": "trisect" if len(item_cols) == 3 else ("bisect" if len(item_cols) == 2 else "none"),
+                    "horizontal_spacing": "small",
+                    "columns": item_cols,
+                })
                 if idx < (cur_page - 1) * _PAGE_SIZE + len(page_items):
                     elements.append({"tag": "hr"})
 

@@ -251,20 +251,29 @@ def build_help_card(is_admin_user: bool = False, plugins=None, active_tab: str =
         tab = "all"
 
     tab_defs = [
-        ("all", "📋 全览"),
-        ("common", "⚡ 常用与模型"),
-        ("project", "📁 工程与调度"),
-        ("eco", "🧩 扩展生态"),
+        ("all", "全览"),
+        ("common", "常用"),
+        ("project", "工程"),
+        ("eco", "生态"),
     ]
     if is_admin_user:
-        tab_defs.append(("admin", "🔐 运维管理"))
+        tab_defs.append(("admin", "管理"))
 
-    tab_buttons = [
+    tab_cols = [
         {
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": label},
-            "type": "primary" if tab == t_key else "default",
-            "value": {"action": "help_switch_tab", "tab": t_key},
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+                {
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": label},
+                    "type": "primary" if tab == t_key else "default",
+                    "size": "small",
+                    "width": "fill",
+                    "value": {"action": "help_switch_tab", "tab": t_key},
+                }
+            ],
         }
         for t_key, label in tab_defs
     ]
@@ -275,17 +284,12 @@ def build_help_card(is_admin_user: bool = False, plugins=None, active_tab: str =
     except Exception:
         desktop_mode = False
 
-    intro_text = "🤖 **欢迎使用 Antigravity 智能助理控制台！**\n点击下方分类标签毫秒级切换视图，或点击底部按钮一键唤起面板："
-
     elements = [
         {
-            "tag": "markdown",
-            "content": intro_text,
-        },
-        {
-            "tag": "action",
-            "layout": "flow",
-            "actions": tab_buttons,
+            "tag": "column_set",
+            "flex_mode": "none",
+            "horizontal_spacing": "small",
+            "columns": tab_cols,
         },
     ]
 
@@ -405,112 +409,82 @@ def build_help_card(is_admin_user: bool = False, plugins=None, active_tab: str =
             ),
         })
 
-    quick_actions = []
+    launch_row = None
     if desktop_mode:
         try:
             from utils.desktop_bridge import is_desktop_app_running
             if not is_desktop_app_running():
-                quick_actions.append({
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "🚀 启动 Antigravity"},
-                    "type": "primary",
-                    "value": {"action": "launch_desktop_app", "source": "help", "tab": tab},
-                })
+                launch_row = {
+                    "tag": "column_set",
+                    "flex_mode": "none",
+                    "horizontal_spacing": "small",
+                    "columns": [
+                        {
+                            "tag": "column",
+                            "width": "weighted",
+                            "weight": 1,
+                            "elements": [
+                                {
+                                    "tag": "button",
+                                    "text": {"tag": "plain_text", "content": "🚀 启动 Antigravity"},
+                                    "type": "primary",
+                                    "size": "small",
+                                    "width": "fill",
+                                    "value": {"action": "launch_desktop_app", "source": "help", "tab": tab},
+                                }
+                            ],
+                        }
+                    ],
+                }
         except Exception:
             pass
-    quick_actions.extend([
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "📁 项目管理"},
-                    "type": "default" if quick_actions else "primary",
-                    "value": {"action": "user_choice", "choice": "/project", "label": "项目管理"}
-                },
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "🤖 切换模型"},
-                    "type": "default",
-                    "value": {"action": "user_choice", "choice": "/model", "label": "切换模型"}
-                },
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "⏱️ 计划任务"},
-                    "type": "default",
-                    "value": {"action": "open_cron_panel"}
-                },
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "🧠 技能中心"},
-                    "type": "default",
-                    "value": {"action": "user_choice", "choice": "/skills", "label": "技能中心"}
-                },
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "🔌 原生插件"},
-                    "type": "default",
-                    "value": {"action": "user_choice", "choice": "/agyplugin", "label": "原生插件"}
-                },
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "🛠️ MCP 服务"},
-                    "type": "default",
-                    "value": {"action": "user_choice", "choice": "/mcp", "label": "MCP 服务"}
-                },
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "🧠 偏好记忆"},
-                    "type": "default",
-                    "value": {"action": "user_choice", "choice": "/memory", "label": "偏好记忆"}
-                },
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "📝 记事本"},
-                    "type": "default",
-                    "value": {"action": "user_choice", "choice": "/note", "label": "记事本"}
-                },
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "📊 容量看板"},
-                    "type": "default",
-                    "value": {"action": "user_choice", "choice": "/context", "label": "容量看板"}
-                },
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "🧹 清空上下文"},
-                    "type": "danger",
-                    "confirm": {
-                        "title": {"tag": "plain_text", "content": "确认清空当前对话上下文"},
-                        "text": {"tag": "plain_text", "content": "清空后将开启全新对话（项目长效记忆不受影响），确定继续吗？"}
-                    },
-                    "value": {"action": "user_choice", "choice": "/clear", "label": "清空上下文"}
-                }
-    ])
 
-    elements.extend([
-        {"tag": "hr"},
-        {
-            "tag": "markdown",
-            "content": "🎯 **快捷交互控制** (点击一键调起)："
-        },
-        {
-            "tag": "action",
-            "layout": "flow",
-            "actions": quick_actions
-        },
-    ])
+    def _qbtn(label, value, btn_type="default", confirm=None):
+        b = {
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": label},
+            "type": btn_type,
+            "size": "small",
+            "width": "fill",
+            "value": value,
+        }
+        if confirm:
+            b["confirm"] = confirm
+        return {"tag": "column", "width": "weighted", "weight": 1, "elements": [b]}
 
-    if tab == "all":
-        elements.extend([
-            {"tag": "hr"},
-            {
-                "tag": "markdown",
-                "content": (
-                    "⚙️ **系统功能特性：**\n"
-                    "• **多模态文件解析**：支持处理 PDF、Word、语音、视频与图片格式\n"
-                    "• **受控终端执行**：支持受控执行终端命令与工作区文件读写\n"
-                    "• **网页内容解析**：输入网页链接可自动提取关键内容摘要"
-                )
-            },
-        ])
+    quick_row_1 = {
+        "tag": "column_set",
+        "flex_mode": "trisect",
+        "horizontal_spacing": "small",
+        "columns": [
+            _qbtn("📁 项目", {"action": "user_choice", "choice": "/project", "label": "项目管理"}, "default" if launch_row else "primary"),
+            _qbtn("🤖 模型", {"action": "user_choice", "choice": "/model", "label": "切换模型"}),
+            _qbtn("⏱️ 任务", {"action": "open_cron_panel"}),
+        ],
+    }
+    quick_row_2 = {
+        "tag": "column_set",
+        "flex_mode": "trisect",
+        "horizontal_spacing": "small",
+        "columns": [
+            _qbtn("🧠 记忆", {"action": "user_choice", "choice": "/memory", "label": "偏好记忆"}),
+            _qbtn("📝 记事", {"action": "user_choice", "choice": "/note", "label": "记事本"}),
+            _qbtn(
+                "🧹 清空",
+                {"action": "user_choice", "choice": "/clear", "label": "清空上下文"},
+                btn_type="danger",
+                confirm={
+                    "title": {"tag": "plain_text", "content": "确认清空当前对话上下文"},
+                    "text": {"tag": "plain_text", "content": "清空后将开启全新对话（项目长效记忆不受影响），确定继续吗？"},
+                },
+            ),
+        ],
+    }
+
+    elements.append({"tag": "hr"})
+    if launch_row:
+        elements.append(launch_row)
+    elements.extend([quick_row_1, quick_row_2])
 
     elements.append(create_footer())
 
@@ -532,8 +506,8 @@ def build_status_card(cpu, mem_mb, uptime_str, status, restarts, err_logs="", gi
 
     warm_sessions = bot_stats.get("warm_sessions")
     load_avg = bot_stats.get("load_avg", "")
-    warm_line = f"\n- **ACP 温池活跃会话**：{warm_sessions} 个" if warm_sessions is not None else ""
-    load_line = f"\n- **系统平均负载 (1/5/15m)**：`{load_avg}`" if load_avg else ""
+    warm_line = f"\n- **活跃温池**：{warm_sessions} 个" if warm_sessions is not None else ""
+    load_line = f"\n- **负载**：`{load_avg}`" if load_avg else ""
 
     desktop_block = ""
     show_launch_desktop_btn = False
@@ -552,32 +526,50 @@ def build_status_card(cpu, mem_mb, uptime_str, status, restarts, err_logs="", gi
         else:
             ls_line = "⚪ 未启动"
             show_launch_desktop_btn = True
-        desktop_block = f"\n**桌面端连接**：{ls_line}"
+        desktop_block = f" · **桌面端连接**：{ls_line}"
 
     elements = [
         {
             "tag": "markdown",
-            "content": f"**服务状态**：{status_emoji} {status.upper()}{desktop_block}\n**运行时长**：{uptime_str}\n**重启次数**：{restarts} 次"
+            "content": f"**状态**：{status_emoji} {status.upper()}{desktop_block}\n**运行**：{uptime_str} · **重启**：{restarts} 次"
         },
         {"tag": "hr"},
         {
-            "tag": "markdown",
-            "content": f"**🌿 代码库状态 (Git)**\n{git_status}"
+            "tag": "column_set",
+            "flex_mode": "bisect",
+            "horizontal_spacing": "small",
+            "columns": [
+                {
+                    "tag": "column",
+                    "width": "weighted",
+                    "weight": 1,
+                    "elements": [
+                        {
+                            "tag": "markdown",
+                            "content": (
+                                f"**📈 请求统计**\n"
+                                f"- 总计：{bot_stats.get('total_requests', 0)}（成功 {bot_stats.get('success_requests', 0)} / 异常 {bot_stats.get('failed_requests', 0)}）\n"
+                                f"- Tokens：{bot_stats.get('total_tokens', 0):,}"
+                            ),
+                        }
+                    ],
+                },
+                {
+                    "tag": "column",
+                    "width": "weighted",
+                    "weight": 1,
+                    "elements": [
+                        {
+                            "tag": "markdown",
+                            "content": f"**💻 资源占用**\n- CPU：{cpu}% · 内存：{mem_mb} MB{warm_line}{load_line}",
+                        }
+                    ],
+                },
+            ],
         },
-        {"tag": "hr"},
         {
             "tag": "markdown",
-            "content": (
-                f"**📈 机器人运行与算力统计 (自上次启动以来)**\n"
-                f"- **总请求数**: {bot_stats.get('total_requests', 0)} "
-                f"(成功 {bot_stats.get('success_requests', 0)} · 异常 {bot_stats.get('failed_requests', 0)})\n"
-                f"- **累计消耗 Tokens**: {bot_stats.get('total_tokens', 0):,}"
-            )
-        },
-        {"tag": "hr"},
-        {
-            "tag": "markdown",
-            "content": f"**💻 进程与宿主资源占用**\n- **CPU**：{cpu}% · **常驻内存 (RSS)**：{mem_mb} MB{warm_line}{load_line}"
+            "content": f"**🌿 代码库 (Git)**\n{git_status}",
         },
     ]
     if err_logs and str(err_logs).strip():
@@ -589,50 +581,51 @@ def build_status_card(cpu, mem_mb, uptime_str, status, restarts, err_logs="", gi
                 expanded=False,
             )
         )
-    status_actions = []
-    if show_launch_desktop_btn:
-        status_actions.append({
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": "🚀 启动 Antigravity"},
-            "type": "primary",
-            "value": {"action": "launch_desktop_app", "source": "status"},
-        })
-    status_actions.extend([
-        {
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": "🔄 秒级刷新"},
-            "type": "default" if show_launch_desktop_btn else "primary",
-            "value": {"action": "refresh_status", "fetch_remote": False}
-        },
-        {
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": "🔍 检查远端更新"},
-            "type": "default",
-            "value": {"action": "refresh_status", "fetch_remote": True}
-        },
-        {
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": "🔐 权限体检"},
-            "type": "default",
-            "value": {"action": "user_choice", "choice": "/perm", "label": "权限体检"}
-        },
-        {
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": "📊 查看配额"},
-            "type": "default",
-            "value": {"action": "user_choice", "choice": "/quota", "label": "查看配额"}
-        }
-    ])
 
-    elements.extend([
-        {"tag": "hr"},
-        {
-            "tag": "action",
-            "layout": "flow",
-            "actions": status_actions
-        },
-        create_footer(),
-    ])
+    def _sbtn(label, value, btn_type="default"):
+        return {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+                {
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": label},
+                    "type": btn_type,
+                    "size": "small",
+                    "width": "fill",
+                    "value": value,
+                }
+            ],
+        }
+
+    elements.append({"tag": "hr"})
+    if show_launch_desktop_btn:
+        elements.append({
+            "tag": "column_set",
+            "flex_mode": "none",
+            "horizontal_spacing": "small",
+            "columns": [_sbtn("🚀 启动 Antigravity", {"action": "launch_desktop_app", "source": "status"}, "primary")],
+        })
+    elements.append({
+        "tag": "column_set",
+        "flex_mode": "bisect",
+        "horizontal_spacing": "small",
+        "columns": [
+            _sbtn("🔄 秒级刷新", {"action": "refresh_status", "fetch_remote": False}, "default" if show_launch_desktop_btn else "primary"),
+            _sbtn("🔍 检查远端更新", {"action": "refresh_status", "fetch_remote": True}),
+        ],
+    })
+    elements.append({
+        "tag": "column_set",
+        "flex_mode": "bisect",
+        "horizontal_spacing": "small",
+        "columns": [
+            _sbtn("🔐 权限体检", {"action": "user_choice", "choice": "/perm", "label": "权限体检"}),
+            _sbtn("📊 查看配额", {"action": "user_choice", "choice": "/quota", "label": "查看配额"}),
+        ],
+    })
+    elements.append(create_footer())
 
     return {
         "config": {"wide_screen_mode": True},

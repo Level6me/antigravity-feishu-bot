@@ -94,60 +94,47 @@ def build_agy_plugin_panel_card(
     if error_msg or notice or needs_session_reload:
         elements.append({"tag": "hr"})
 
-    # 3. Top navigation bar
-    nav_actions: List[Dict[str, Any]] = [
-        {
+    def _ap_btn(label: str, value: Dict[str, Any], btn_type: str = "default", confirm: Optional[Dict[str, Any]] = None, width: str = "fill", weight: int = 1, auto: bool = False) -> Dict[str, Any]:
+        b: Dict[str, Any] = {
             "tag": "button",
-            "text": {
-                "tag": "plain_text",
-                "content": f"{'▶ ' if is_list_tab else ''}📦 已安装插件 ({total_cnt})",
-            },
-            "type": "primary" if is_list_tab else "default",
-            "value": {"action": "agy_plugin_tab", "tab": "list", "filter": filter_status, "page": 1},
-        },
-        {
-            "tag": "button",
-            "text": {
-                "tag": "plain_text",
-                "content": f"{'▶ ' if not is_list_tab else ''}➕ 安装 / 导入与校验",
-            },
-            "type": "primary" if not is_list_tab else "default",
-            "value": {"action": "agy_plugin_tab", "tab": "install", "filter": filter_status, "page": page},
-        },
-        {
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": "🔄 刷新"},
-            "type": "default",
-            "value": {"action": "agy_plugin_refresh", "tab": active_tab, "filter": filter_status, "page": page},
-        },
-    ]
-    elements.append({"tag": "action", "layout": "flow", "actions": nav_actions})
+            "text": {"tag": "plain_text", "content": label},
+            "type": btn_type,
+            "size": "small",
+            "width": width,
+            "value": value,
+        }
+        if confirm:
+            b["confirm"] = confirm
+        if auto:
+            return {"tag": "column", "width": "auto", "elements": [b]}
+        return {"tag": "column", "width": "weighted", "weight": weight, "elements": [b]}
+
+    # 3. Single-row compact navigation bar
+    elements.append({
+        "tag": "column_set",
+        "flex_mode": "none",
+        "horizontal_spacing": "small",
+        "columns": [
+            _ap_btn(f"插件({total_cnt})", {"action": "agy_plugin_tab", "tab": "list", "filter": filter_status, "page": 1}, "primary" if is_list_tab else "default", weight=3),
+            _ap_btn("➕ 安装/导入", {"action": "agy_plugin_tab", "tab": "install", "filter": filter_status, "page": page}, "primary" if not is_list_tab else "default", weight=3),
+            _ap_btn("🔄", {"action": "agy_plugin_refresh", "tab": active_tab, "filter": filter_status, "page": page}, width="default", auto=True),
+        ],
+    })
     elements.append({"tag": "hr"})
 
     # 4. Tab content
     if is_list_tab:
         f_norm = filter_status if filter_status in ("all", "enabled", "disabled") else "all"
-        filter_actions = [
-            {
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": f"{'● ' if f_norm == 'all' else ''}全部 ({total_cnt})"},
-                "type": "primary" if f_norm == "all" else "default",
-                "value": {"action": "agy_plugin_filter", "filter": "all"},
-            },
-            {
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": f"{'● ' if f_norm == 'enabled' else ''}🟢 已启用 ({enabled_cnt})"},
-                "type": "primary" if f_norm == "enabled" else "default",
-                "value": {"action": "agy_plugin_filter", "filter": "enabled"},
-            },
-            {
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": f"{'● ' if f_norm == 'disabled' else ''}⚪ 已禁用 ({disabled_cnt})"},
-                "type": "primary" if f_norm == "disabled" else "default",
-                "value": {"action": "agy_plugin_filter", "filter": "disabled"},
-            },
-        ]
-        elements.append({"tag": "action", "layout": "flow", "actions": filter_actions})
+        elements.append({
+            "tag": "column_set",
+            "flex_mode": "trisect",
+            "horizontal_spacing": "small",
+            "columns": [
+                _ap_btn(f"全部({total_cnt})", {"action": "agy_plugin_filter", "filter": "all"}, "primary" if f_norm == "all" else "default"),
+                _ap_btn(f"启用({enabled_cnt})", {"action": "agy_plugin_filter", "filter": "enabled"}, "primary" if f_norm == "enabled" else "default"),
+                _ap_btn(f"禁用({disabled_cnt})", {"action": "agy_plugin_filter", "filter": "disabled"}, "primary" if f_norm == "disabled" else "default"),
+            ],
+        })
 
         if f_norm == "enabled":
             filtered = [p for p in all_plugins if p.get("enabled", True)]
@@ -162,11 +149,9 @@ def build_agy_plugin_panel_card(
 
         if not page_items:
             empty_hint = (
-                "当前尚未发现已安装的 `agy` 原生插件。\n\n"
-                "👉 点击上方 **【➕ 安装 / 导入与校验】** 可一键从 Claude / Gemini 导入或安装插件，也可发送：\n"
-                "`/agyplugin install <目录路径或GitHub地址>`"
+                "暂无已安装原生插件，可点击上方「➕ 安装/导入」从 Claude / Gemini 导入或安装。"
                 if total_cnt == 0
-                else "当前筛选条件下没有匹配的原生插件。"
+                else "当前筛选条件下暂无匹配的原生插件。"
             )
             elements.append({"tag": "markdown", "content": f"ℹ️ *{empty_hint}*"})
         else:
@@ -182,7 +167,7 @@ def build_agy_plugin_panel_card(
                 comps = item.get("components") if isinstance(item.get("components"), dict) else {}
 
                 scope_badge = _format_scope_badge(scope)
-                status_badge = "🟢 已启用" if enabled else "⚪ 已禁用"
+                status_badge = "🟢 启用" if enabled else "⚪ 禁用"
                 ver_tag = f" `v{version}`" if version and version != "-" else ""
                 title_part = f"**{idx}. {display_name}** (`{name}`{ver_tag})" if display_name != name else f"**{idx}. `{name}`**{ver_tag}"
 
@@ -197,93 +182,98 @@ def build_agy_plugin_panel_card(
                 ):
                     c_val = int(comps.get(ck) or 0)
                     if c_val > 0:
-                        comp_badges.append(f"{clabel}: {c_val}")
-                comp_str = f"  |  {' · '.join(comp_badges)}" if comp_badges else ""
+                        comp_badges.append(f"{clabel}:{c_val}")
+                comp_str = f" · {' / '.join(comp_badges)}" if comp_badges else ""
 
-                md_lines = [f"{title_part}  {scope_badge} · {status_badge}{comp_str}"]
+                md_lines = [f"{title_part}\n<font color='grey'>{scope_badge} · {status_badge}{comp_str}</font>"]
                 if desc:
-                    md_lines.append(f"• 说明：{_truncate(desc, 140)}")
+                    md_lines.append(f"<font color='grey'>{_truncate(desc, 120)}</font>")
 
                 is_expanded = bool(expanded_name and expanded_name == name)
                 if is_expanded:
                     if p_path:
                         md_lines.append(f"• 路径：`{_truncate(p_path, 140)}`")
                     if item.get("skill_names"):
-                        md_lines.append(f"• 包含 Skills：`{', '.join(item['skill_names'][:12])}`")
+                        md_lines.append(f"• Skills：`{', '.join(item['skill_names'][:12])}`")
                     if item.get("mcp_names"):
-                        md_lines.append(f"• 包含 MCP：`{', '.join(item['mcp_names'][:10])}`")
+                        md_lines.append(f"• MCP：`{', '.join(item['mcp_names'][:10])}`")
                     if item.get("rule_files"):
-                        md_lines.append(f"• 包含 Rules：`{', '.join(item['rule_files'][:8])}`")
+                        md_lines.append(f"• Rules：`{', '.join(item['rule_files'][:8])}`")
                     if item.get("suggested_prompts"):
                         prompts_preview = " / ".join(f"“{_truncate(sp, 35)}”" for sp in item["suggested_prompts"][:2])
-                        md_lines.append(f"• 推荐示例：{prompts_preview}")
-                    md_lines.append(
-                        f"• CLI 快捷操作：`/agyplugin {'disable' if enabled else 'enable'} {dir_name}` | `/agyplugin validate {p_path or dir_name}`"
-                    )
+                        md_lines.append(f"• 示例：{prompts_preview}")
 
                 elements.append({"tag": "markdown", "content": "\n".join(md_lines)})
 
-                row_actions: List[Dict[str, Any]] = []
+                item_cols: List[Dict[str, Any]] = []
                 if is_admin_user:
-                    row_actions.append({
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": "⏸️ 禁用" if enabled else "▶️ 启用"},
-                        "type": "default" if enabled else "primary",
-                        "value": {
-                            "action": "agy_plugin_toggle",
-                            "name": name,
-                            "dir_name": dir_name,
-                            "enable": not enabled,
-                            "filter": f_norm,
-                            "page": cur_page,
-                        },
-                    })
-                row_actions.append({
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "🔼 收起详情" if is_expanded else "🔍 详情"},
-                    "type": "default",
-                    "value": {
-                        "action": "agy_plugin_detail",
-                        "name": "" if is_expanded else name,
-                        "filter": f_norm,
-                        "page": cur_page,
-                    },
-                })
-                if is_admin_user and (p_path or dir_name):
-                    row_actions.append({
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": "🩺 校验"},
-                        "type": "default",
-                        "value": {
-                            "action": "agy_plugin_validate",
-                            "target": p_path or dir_name,
-                            "filter": f_norm,
-                            "page": cur_page,
-                        },
-                    })
-                if is_admin_user and scope != "builtin":
-                    row_actions.append({
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": "🗑️ 卸载"},
-                        "type": "danger",
-                        "confirm": {
-                            "title": {"tag": "plain_text", "content": f"确认卸载原生插件「{name}」？"},
-                            "text": {
-                                "tag": "plain_text",
-                                "content": "卸载后该插件捆绑的 Skills、Rules 与 MCP 将不再加载。",
+                    item_cols.append(
+                        _ap_btn(
+                            "⏸️ 禁用" if enabled else "▶️ 启用",
+                            {
+                                "action": "agy_plugin_toggle",
+                                "name": name,
+                                "dir_name": dir_name,
+                                "enable": not enabled,
+                                "filter": f_norm,
+                                "page": cur_page,
                             },
-                        },
-                        "value": {
-                            "action": "agy_plugin_uninstall",
-                            "name": dir_name or name,
-                            "path": p_path,
-                            "scope": scope,
+                            "default" if enabled else "primary",
+                        )
+                    )
+                item_cols.append(
+                    _ap_btn(
+                        "🔼 收起" if is_expanded else "📄 详情",
+                        {
+                            "action": "agy_plugin_detail",
+                            "name": "" if is_expanded else name,
                             "filter": f_norm,
                             "page": cur_page,
                         },
+                    )
+                )
+                if is_admin_user and scope != "builtin":
+                    item_cols.append(
+                        _ap_btn(
+                            "🗑️ 卸载",
+                            {
+                                "action": "agy_plugin_uninstall",
+                                "name": dir_name or name,
+                                "path": p_path,
+                                "scope": scope,
+                                "filter": f_norm,
+                                "page": cur_page,
+                            },
+                            btn_type="danger",
+                            confirm={
+                                "title": {"tag": "plain_text", "content": f"确认卸载原生插件「{name}」？"},
+                                "text": {"tag": "plain_text", "content": "卸载后该插件捆绑的 Skills、Rules 与 MCP 将不再加载。"},
+                            },
+                        )
+                    )
+                elements.append({
+                    "tag": "column_set",
+                    "flex_mode": "trisect" if len(item_cols) == 3 else ("bisect" if len(item_cols) == 2 else "none"),
+                    "horizontal_spacing": "small",
+                    "columns": item_cols,
+                })
+                if is_expanded and is_admin_user and (p_path or dir_name):
+                    elements.append({
+                        "tag": "column_set",
+                        "flex_mode": "none",
+                        "horizontal_spacing": "small",
+                        "columns": [
+                            _ap_btn(
+                                "🩺 校验插件结构",
+                                {
+                                    "action": "agy_plugin_validate",
+                                    "target": p_path or dir_name,
+                                    "filter": f_norm,
+                                    "page": cur_page,
+                                },
+                            )
+                        ],
                     })
-
-                elements.append({"tag": "action", "layout": "flow", "actions": row_actions})
                 if idx < (cur_page - 1) * _PAGE_SIZE + len(page_items):
                     elements.append({"tag": "hr"})
 

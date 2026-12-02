@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, List, Optional
 
-from cards.common import create_footer, as_card_v2
+from cards.common import as_card_v2, build_collapsible_panel, create_footer
 
 _PAGE_SIZE = 5
 
@@ -128,132 +128,115 @@ def build_skill_panel_card(
     if notice or needs_session_reload or pinned_list:
         elements.append({"tag": "hr"})
 
-    # 4. Top navigation tabs
-    nav_actions: List[Dict[str, Any]] = [
-        {
+    def _sk_btn(label: str, value: Dict[str, Any], btn_type: str = "default", confirm: Optional[Dict[str, Any]] = None, width: str = "fill", weight: int = 1, auto: bool = False) -> Dict[str, Any]:
+        b: Dict[str, Any] = {
             "tag": "button",
-            "text": {
-                "tag": "plain_text",
-                "content": f"{'▶ ' if is_list_tab else ''}📚 技能库 ({total_cnt})",
-            },
-            "type": "primary" if is_list_tab else "default",
-            "value": {"action": "skill_tab", "tab": "list", "filter": filter_scope, "page": 1, "q": search_query},
-        },
-        {
-            "tag": "button",
-            "text": {
-                "tag": "plain_text",
-                "content": f"{'▶ ' if not is_list_tab else ''}➕ 新建 / 安装技能",
-            },
-            "type": "primary" if not is_list_tab else "default",
-            "value": {"action": "skill_tab", "tab": "add", "filter": filter_scope, "page": page, "q": search_query},
-        },
-        {
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": "🔄 刷新"},
-            "type": "default",
-            "value": {"action": "skill_refresh", "tab": active_tab, "filter": filter_scope, "page": page, "q": search_query},
-        },
-    ]
-    elements.append({"tag": "action", "layout": "flow", "actions": nav_actions})
+            "text": {"tag": "plain_text", "content": label},
+            "type": btn_type,
+            "size": "small",
+            "width": width,
+            "value": value,
+        }
+        if confirm:
+            b["confirm"] = confirm
+        if auto:
+            return {"tag": "column", "width": "auto", "elements": [b]}
+        return {"tag": "column", "width": "weighted", "weight": weight, "elements": [b]}
+
+    # 4. Single-row compact navigation bar
+    elements.append({
+        "tag": "column_set",
+        "flex_mode": "none",
+        "horizontal_spacing": "small",
+        "columns": [
+            _sk_btn(f"技能库({total_cnt})", {"action": "skill_tab", "tab": "list", "filter": filter_scope, "page": 1, "q": search_query}, "primary" if is_list_tab else "default", weight=3),
+            _sk_btn("➕ 新增/安装", {"action": "skill_tab", "tab": "add", "filter": filter_scope, "page": page, "q": search_query}, "primary" if not is_list_tab else "default", weight=3),
+            _sk_btn("🔄", {"action": "skill_refresh", "tab": active_tab, "filter": filter_scope, "page": page, "q": search_query}, width="default", auto=True),
+        ],
+    })
     elements.append({"tag": "hr"})
 
     if is_list_tab:
-        # 5. Scope & status filter bar
+        # 5. Compact 2-row small filter bar + collapsible search panel
         valid_filters = ("all", "pinned", "workspace", "global", "builtin", "disabled")
         f_norm = filter_scope if filter_scope in valid_filters else "all"
-        filter_actions: List[Dict[str, Any]] = [
-            {
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": f"{'● ' if f_norm == 'all' else ''}全部 ({total_cnt})"},
-                "type": "primary" if f_norm == "all" else "default",
-                "value": {"action": "skill_filter", "filter": "all", "q": search_query},
-            },
-            {
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": f"{'● ' if f_norm == 'pinned' else ''}📌 已挂载 ({pinned_cnt})"},
-                "type": "primary" if f_norm == "pinned" else "default",
-                "value": {"action": "skill_filter", "filter": "pinned", "q": search_query},
-            },
-            {
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": f"{'● ' if f_norm == 'workspace' else ''}📁 工作区 ({ws_cnt})"},
-                "type": "primary" if f_norm == "workspace" else "default",
-                "value": {"action": "skill_filter", "filter": "workspace", "q": search_query},
-            },
-            {
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": f"{'● ' if f_norm == 'global' else ''}🌐 全局 ({global_cnt})"},
-                "type": "primary" if f_norm == "global" else "default",
-                "value": {"action": "skill_filter", "filter": "global", "q": search_query},
-            },
-            {
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": f"{'● ' if f_norm == 'builtin' else ''}🏛️ 内置 ({builtin_cnt})"},
-                "type": "primary" if f_norm == "builtin" else "default",
-                "value": {"action": "skill_filter", "filter": "builtin", "q": search_query},
-            },
+        elements.append({
+            "tag": "column_set",
+            "flex_mode": "trisect",
+            "horizontal_spacing": "small",
+            "columns": [
+                _sk_btn(f"全部({total_cnt})", {"action": "skill_filter", "filter": "all", "q": search_query}, "primary" if f_norm == "all" else "default"),
+                _sk_btn(f"已挂载({pinned_cnt})", {"action": "skill_filter", "filter": "pinned", "q": search_query}, "primary" if f_norm == "pinned" else "default"),
+                _sk_btn(f"工作区({ws_cnt})", {"action": "skill_filter", "filter": "workspace", "q": search_query}, "primary" if f_norm == "workspace" else "default"),
+            ],
+        })
+        row2_cols = [
+            _sk_btn(f"全局({global_cnt})", {"action": "skill_filter", "filter": "global", "q": search_query}, "primary" if f_norm == "global" else "default"),
+            _sk_btn(f"内置({builtin_cnt})", {"action": "skill_filter", "filter": "builtin", "q": search_query}, "primary" if f_norm == "builtin" else "default"),
         ]
         if disabled_cnt > 0 or f_norm == "disabled":
-            filter_actions.append({
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": f"{'● ' if f_norm == 'disabled' else ''}⚪ 已禁用 ({disabled_cnt})"},
-                "type": "primary" if f_norm == "disabled" else "default",
-                "value": {"action": "skill_filter", "filter": "disabled", "q": search_query},
-            })
-        elements.append({"tag": "action", "layout": "flow", "actions": filter_actions})
+            row2_cols.append(
+                _sk_btn(f"禁用({disabled_cnt})", {"action": "skill_filter", "filter": "disabled", "q": search_query}, "primary" if f_norm == "disabled" else "default")
+            )
+        elements.append({
+            "tag": "column_set",
+            "flex_mode": "trisect" if len(row2_cols) == 3 else "bisect",
+            "horizontal_spacing": "small",
+            "columns": row2_cols,
+        })
 
-        # Keyword search bar form
-        search_cols: List[Dict[str, Any]] = [
+        # Search form collapsed by default unless an active query is set
+        search_panel_els: List[Dict[str, Any]] = [
             {
-                "tag": "column",
-                "width": "auto",
+                "tag": "form",
+                "name": "skill_search_form",
                 "elements": [
                     {
-                        "tag": "button",
-                        "name": "skill_search_btn",
-                        "text": {"tag": "plain_text", "content": "🔍 搜索技能"},
-                        "type": "primary",
-                        "action_type": "form_submit",
-                        "value": {"action": "skill_search_submit", "filter": f_norm},
-                    }
+                        "tag": "input",
+                        "name": "skill_query",
+                        "required": False,
+                        "width": "fill",
+                        "max_length": 64,
+                        "default_value": search_query,
+                        "placeholder": {"tag": "plain_text", "content": "输入关键词过滤名称或描述（如 python / react）"},
+                    },
+                    {
+                        "tag": "column_set",
+                        "flex_mode": "none",
+                        "columns": [
+                            {
+                                "tag": "column",
+                                "width": "auto",
+                                "elements": [
+                                    {
+                                        "tag": "button",
+                                        "name": "skill_search_btn",
+                                        "text": {"tag": "plain_text", "content": "🔍 搜索"},
+                                        "type": "primary",
+                                        "size": "small",
+                                        "action_type": "form_submit",
+                                        "value": {"action": "skill_search_submit", "filter": f_norm},
+                                    }
+                                ],
+                            }
+                        ],
+                    },
                 ],
             }
         ]
-        elements.append({
-            "tag": "form",
-            "name": "skill_search_form",
-            "elements": [
-                {
-                    "tag": "input",
-                    "name": "skill_query",
-                    "required": False,
-                    "width": "fill",
-                    "max_length": 64,
-                    "default_value": search_query,
-                    "placeholder": {"tag": "plain_text", "content": "输入关键词过滤技能名称或描述（如 python / passport / react / seo）"},
-                },
-                {
-                    "tag": "column_set",
-                    "flex_mode": "none",
-                    "background_style": "default",
-                    "columns": search_cols,
-                },
-            ],
-        })
         if search_query:
-            elements.append({
-                "tag": "action",
-                "layout": "flow",
-                "actions": [
-                    {
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": f"✖️ 清除搜索词「{search_query}」"},
-                        "type": "default",
-                        "value": {"action": "skill_search_clear", "filter": f_norm},
-                    }
-                ],
+            search_panel_els.append({
+                "tag": "column_set",
+                "flex_mode": "none",
+                "columns": [_sk_btn(f"✖ 清除「{search_query}」", {"action": "skill_search_clear", "filter": f_norm})],
             })
+        elements.append(
+            build_collapsible_panel(
+                f"🔍 搜索技能（当前：`{search_query}`）" if search_query else "🔍 搜索技能",
+                search_panel_els,
+                expanded=bool(search_query),
+            )
+        )
         elements.append({"tag": "hr"})
 
         # Apply scope/status filter
@@ -278,7 +261,7 @@ def build_skill_panel_card(
             empty_msg = (
                 f"未找到与关键词「`{search_query}`」匹配的技能。"
                 if search_query
-                else "当前筛选分类下暂无技能。点击上方 **【➕ 新建 / 安装技能】** 可创建或从 GitHub 安装技能。"
+                else "当前分类下暂无技能，可点击上方「➕ 新增/安装」。"
             )
             elements.append({"tag": "markdown", "content": f"ℹ️ *{empty_msg}*"})
         else:
@@ -293,93 +276,99 @@ def build_skill_panel_card(
                 is_pinned = name.lower() in pinned_set or dir_name.lower() in pinned_set
 
                 s_badge = _scope_badge(scope)
-                st_badge = "🟢 已启用" if enabled else "⚪ 已禁用"
-                pin_badge = " · 📌 `已挂载`" if is_pinned else ""
-                asset_str = f"  |  附属目录: `{', '.join(assets)}`" if assets else ""
+                st_badge = "🟢 启用" if enabled else "⚪ 禁用"
+                pin_badge = " · 📌" if is_pinned else ""
+                asset_str = f" · `{', '.join(assets)}`" if assets else ""
 
                 md_lines = [
-                    f"**{idx}. `{name}`**  {s_badge} · {st_badge}{pin_badge}{asset_str}",
-                    f"• 触发说明：{_truncate(desc, 150)}",
+                    f"**{idx}. `{name}`** {s_badge} · {st_badge}{pin_badge}{asset_str}",
+                    f"<font color='grey'>{_truncate(desc, 120)}</font>",
                 ]
 
                 is_expanded = bool(expanded_name and expanded_name.lower() == name.lower())
                 if is_expanded:
-                    if len(desc) > 150:
-                        md_lines.append(f"• 完整描述：{desc[:500]}")
+                    if len(desc) > 120:
+                        md_lines.append(f"• 描述：{desc[:500]}")
                     if md_path:
-                        md_lines.append(f"• 指令文件：`{md_path}`")
+                        md_lines.append(f"• 文件：`{md_path}`")
                     if sk.get("body_preview"):
                         preview_clean = str(sk["body_preview"]).replace("```", "'''")
-                        md_lines.append(f"• 正文摘要：\n> {_truncate(preview_clean.replace(chr(10), ' '), 220)}")
-                    md_lines.append(
-                        f"• CLI 快捷操作：`/skills {'unuse' if is_pinned else 'use'} {name}`"
-                        + (f" | `/skills {'disable' if enabled else 'enable'} {name}`" if scope != "builtin" else "")
-                    )
+                        md_lines.append(f"> {_truncate(preview_clean.replace(chr(10), ' '), 200)}")
 
                 elements.append({"tag": "markdown", "content": "\n".join(md_lines)})
 
-                row_actions: List[Dict[str, Any]] = []
+                item_cols: List[Dict[str, Any]] = []
                 if enabled or is_pinned:
-                    row_actions.append({
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": "📍 取消挂载" if is_pinned else "📌 挂载到会话"},
-                        "type": "default" if is_pinned else "primary",
-                        "value": {
-                            "action": "skill_pin_toggle",
-                            "name": name,
-                            "pin": not is_pinned,
-                            "filter": f_norm,
-                            "page": cur_page,
-                            "q": search_query,
-                        },
-                    })
-                row_actions.append({
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "🔼 收起详情" if is_expanded else "🔍 详情"},
-                    "type": "default",
-                    "value": {
-                        "action": "skill_detail",
-                        "name": "" if is_expanded else name,
-                        "filter": f_norm,
-                        "page": cur_page,
-                        "q": search_query,
-                    },
-                })
-                if is_admin_user and scope != "builtin":
-                    row_actions.append({
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": "⏸️ 禁用" if enabled else "▶️ 启用"},
-                        "type": "default" if enabled else "primary",
-                        "value": {
-                            "action": "skill_toggle",
-                            "name": name,
-                            "enable": not enabled,
-                            "filter": f_norm,
-                            "page": cur_page,
-                            "q": search_query,
-                        },
-                    })
-                    row_actions.append({
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": "🗑️ 移除"},
-                        "type": "danger",
-                        "confirm": {
-                            "title": {"tag": "plain_text", "content": f"确认移除技能「{name}」？"},
-                            "text": {
-                                "tag": "plain_text",
-                                "content": "移除后该技能目录及其 SKILL.md 将被物理删除。",
+                    item_cols.append(
+                        _sk_btn(
+                            "📍 解挂" if is_pinned else "📌 挂载",
+                            {
+                                "action": "skill_pin_toggle",
+                                "name": name,
+                                "pin": not is_pinned,
+                                "filter": f_norm,
+                                "page": cur_page,
+                                "q": search_query,
                             },
-                        },
-                        "value": {
-                            "action": "skill_remove",
-                            "name": name,
+                            "default" if is_pinned else "primary",
+                        )
+                    )
+                item_cols.append(
+                    _sk_btn(
+                        "🔼 收起" if is_expanded else "📄 详情",
+                        {
+                            "action": "skill_detail",
+                            "name": "" if is_expanded else name,
                             "filter": f_norm,
                             "page": cur_page,
                             "q": search_query,
                         },
+                    )
+                )
+                if is_admin_user and scope != "builtin":
+                    item_cols.append(
+                        _sk_btn(
+                            "⏸️ 禁用" if enabled else "▶️ 启用",
+                            {
+                                "action": "skill_toggle",
+                                "name": name,
+                                "enable": not enabled,
+                                "filter": f_norm,
+                                "page": cur_page,
+                                "q": search_query,
+                            },
+                            "default" if enabled else "primary",
+                        )
+                    )
+                elements.append({
+                    "tag": "column_set",
+                    "flex_mode": "trisect" if len(item_cols) == 3 else ("bisect" if len(item_cols) == 2 else "none"),
+                    "horizontal_spacing": "small",
+                    "columns": item_cols,
+                })
+                if is_expanded and is_admin_user and scope != "builtin":
+                    elements.append({
+                        "tag": "column_set",
+                        "flex_mode": "none",
+                        "horizontal_spacing": "small",
+                        "columns": [
+                            _sk_btn(
+                                "🗑️ 移除此技能",
+                                {
+                                    "action": "skill_remove",
+                                    "name": name,
+                                    "filter": f_norm,
+                                    "page": cur_page,
+                                    "q": search_query,
+                                },
+                                btn_type="danger",
+                                confirm={
+                                    "title": {"tag": "plain_text", "content": f"确认移除技能「{name}」？"},
+                                    "text": {"tag": "plain_text", "content": "移除后该技能目录及其 SKILL.md 将被物理删除。"},
+                                },
+                            )
+                        ],
                     })
-
-                elements.append({"tag": "action", "layout": "flow", "actions": row_actions})
                 if idx < (cur_page - 1) * _PAGE_SIZE + len(page_items):
                     elements.append({"tag": "hr"})
 

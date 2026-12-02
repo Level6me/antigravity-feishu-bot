@@ -4,32 +4,51 @@ import os
 import re
 from datetime import datetime
 
-from cards.common import create_footer, sanitize_feishu_markdown, as_card_v2
+from cards.common import as_card_v2, build_collapsible_panel, create_footer, sanitize_feishu_markdown
 
 @as_card_v2
 def build_memory_card(memories, project_memory_summary=None, show_add_form: bool = False, page: int = 1, notice: str = ""):
     elements = []
-    action_buttons = [
+    top_cols = [
         {
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": "🔼 收起输入框" if show_add_form else "➕ 新增偏好"},
-            "type": "primary" if not show_add_form else "default",
-            "value": {"action": "toggle_memory_form", "show": not show_add_form, "page": page}
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+                {
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": "🔼 收起输入" if show_add_form else "➕ 新增偏好"},
+                    "type": "primary" if not show_add_form else "default",
+                    "size": "small",
+                    "width": "fill",
+                    "value": {"action": "toggle_memory_form", "show": not show_add_form, "page": page}
+                }
+            ],
         }
     ]
     if project_memory_summary:
-        action_buttons.append(
+        top_cols.append(
             {
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": "🔄 同步当前会话记忆"},
-                "type": "default",
-                "value": {"action": "backfill_project_memory"}
+                "tag": "column",
+                "width": "weighted",
+                "weight": 1,
+                "elements": [
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": "🔄 同步记忆"},
+                        "type": "default",
+                        "size": "small",
+                        "width": "fill",
+                        "value": {"action": "backfill_project_memory"}
+                    }
+                ],
             }
         )
     elements.append({
-        "tag": "action",
-        "layout": "flow",
-        "actions": action_buttons
+        "tag": "column_set",
+        "flex_mode": "bisect" if len(top_cols) == 2 else "none",
+        "horizontal_spacing": "small",
+        "columns": top_cols,
     })
 
     if notice:
@@ -96,10 +115,13 @@ def build_memory_card(memories, project_memory_summary=None, show_add_form: bool
             preview_md = sanitize_feishu_markdown(capsule_md)
             if len(preview_md) > 1500:
                 preview_md = preview_md[:1500] + "\n_(...更多内容保存在 PROJECT_STATE.md)_"
-            elements.append({
-                "tag": "markdown",
-                "content": f"**📋 项目记忆胶囊 (`PROJECT_STATE.md`) 摘要**：\n{preview_md}"
-            })
+            elements.append(
+                build_collapsible_panel(
+                    "📋 查看项目记忆胶囊摘要 (`PROJECT_STATE.md`)",
+                    [{"tag": "markdown", "content": preview_md}],
+                    expanded=False,
+                )
+            )
         elements.append({"tag": "hr"})
 
     if not memories:

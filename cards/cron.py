@@ -75,82 +75,104 @@ def build_cron_panel_card(tasks, active_tab="user", session_data=None, logs=None
 
     elements = []
 
-    # 顶部说明与快捷按钮栏
+    # 顶部精简状态行（避免与卡片标题重复）
     if active_tab == 'history':
-        subtitle = (
-            f"当前分类：**📜 历史执行记录**（共 **{len(history_logs)}** 条） · "
-            f"*含已自动销毁的一次性任务与周期任务审计流水*"
-        )
+        subtitle = f"📜 **历史执行记录**（共 **{len(history_logs)}** 条）"
     elif active_tab == 'create':
-        subtitle = "当前分类：**➕ 新建计划任务** · *表单一步创建提醒、AI 智能巡检或 Shell 脚本*"
+        subtitle = "➕ **新建计划任务** · 表单一步创建提醒、AI 巡检或脚本"
     else:
-        subtitle = (
-            f"当前分类：**{'👤 用户主动任务' if active_tab == 'user' else '⚙️ 系统后台任务'}**（共 **{len(displayed_tasks)}** 项） · "
-            f"*一次性任务触发后自动归档至历史记录*"
-        )
+        subtitle = f"{'👤 **用户任务**' if active_tab == 'user' else '⚙️ **系统任务**'}（共 **{len(displayed_tasks)}** 项）"
 
-    header_md = f"**⏱️ 计划任务管理中心 (Cron Center)**\n{subtitle}"
-    if notice:
-        header_md += f"\n\n💡 {notice}"
+    header_md = subtitle + (f"\n💡 {notice}" if notice else "")
     elements.append({
         "tag": "markdown",
         "content": header_md,
     })
 
-    # 切换 Tab 按钮与新建任务按钮（统一走内联 Tab，无需再发提示文本刷屏）
-    header_actions = [
-        {
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": "👤 用户任务" if active_tab != 'user' else "🔵 👤 用户任务"},
-            "type": "primary" if active_tab == 'user' else "default",
-            "value": {"action": "switch_cron_tab", "tab": "user"}
-        },
-        {
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": "⚙️ 系统任务" if active_tab != 'system' else "🔵 ⚙️ 系统任务"},
-            "type": "primary" if active_tab == 'system' else "default",
-            "value": {"action": "switch_cron_tab", "tab": "system"}
-        },
-        {
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": "📜 历史记录" if active_tab != 'history' else "🔵 📜 历史记录"},
-            "type": "primary" if active_tab == 'history' else "default",
-            "value": {"action": "switch_cron_tab", "tab": "history"}
-        },
-        {
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": "🔵 ➕ 新建任务" if active_tab == 'create' else "➕ 新建任务"},
-            "type": "primary" if active_tab == 'create' else "default",
-            "value": {"action": "switch_cron_tab", "tab": "create"}
-        }
+    # 单行紧凑 Tab 栏（4 等分小号按钮，避免手机端折成多行）
+    cron_tabs = [
+        ("user", "👤 用户"),
+        ("system", "⚙️ 系统"),
+        ("history", "📜 历史"),
+        ("create", "➕ 新建"),
     ]
+    elements.append({
+        "tag": "column_set",
+        "flex_mode": "none",
+        "horizontal_spacing": "small",
+        "columns": [
+            {
+                "tag": "column",
+                "width": "weighted",
+                "weight": 1,
+                "elements": [
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": t_label},
+                        "type": "primary" if active_tab == t_key else "default",
+                        "size": "small",
+                        "width": "fill",
+                        "value": {"action": "switch_cron_tab", "tab": t_key},
+                    }
+                ],
+            }
+            for t_key, t_label in cron_tabs
+        ],
+    })
     if active_tab == 'user' and has_inactive_user:
-        header_actions.append({
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": "🧹 清理已暂停"},
-            "type": "danger",
-            "confirm": {
-                "title": {"tag": "plain_text", "content": "确认清理已暂停任务"},
-                "text": {"tag": "plain_text", "content": "将移除所有已暂停或已完成的一次性任务（历史日志保留），确定继续吗？"}
-            },
-            "value": {"action": "clear_completed_cron"}
+        elements.append({
+            "tag": "column_set",
+            "flex_mode": "none",
+            "horizontal_spacing": "small",
+            "columns": [
+                {
+                    "tag": "column",
+                    "width": "weighted",
+                    "weight": 1,
+                    "elements": [
+                        {
+                            "tag": "button",
+                            "text": {"tag": "plain_text", "content": "🧹 清理已暂停任务"},
+                            "type": "danger",
+                            "size": "small",
+                            "width": "fill",
+                            "confirm": {
+                                "title": {"tag": "plain_text", "content": "确认清理已暂停任务"},
+                                "text": {"tag": "plain_text", "content": "将移除所有已暂停或已完成的一次性任务（历史日志保留），确定继续吗？"},
+                            },
+                            "value": {"action": "clear_completed_cron"},
+                        }
+                    ],
+                }
+            ],
         })
     elif active_tab == 'history' and history_logs:
-        header_actions.append({
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": "🧹 清空记录"},
-            "type": "danger",
-            "confirm": {
-                "title": {"tag": "plain_text", "content": "确认清空历史记录"},
-                "text": {"tag": "plain_text", "content": "确定清空当前会话全部计划任务历史流水吗？"}
-            },
-            "value": {"action": "clear_cron_logs"}
+        elements.append({
+            "tag": "column_set",
+            "flex_mode": "none",
+            "horizontal_spacing": "small",
+            "columns": [
+                {
+                    "tag": "column",
+                    "width": "weighted",
+                    "weight": 1,
+                    "elements": [
+                        {
+                            "tag": "button",
+                            "text": {"tag": "plain_text", "content": "🧹 清空历史记录"},
+                            "type": "danger",
+                            "size": "small",
+                            "width": "fill",
+                            "confirm": {
+                                "title": {"tag": "plain_text", "content": "确认清空历史记录"},
+                                "text": {"tag": "plain_text", "content": "确定清空当前会话全部计划任务历史流水吗？"},
+                            },
+                            "value": {"action": "clear_cron_logs"},
+                        }
+                    ],
+                }
+            ],
         })
-    elements.append({
-        "tag": "action",
-        "layout": "flow",
-        "actions": header_actions
-    })
     elements.append({"tag": "hr"})
 
     if active_tab == 'create':

@@ -247,38 +247,69 @@ def build_quota_card(quota_data):
                 if "gemini" in best_group and "argon" not in best_group
                 else ("claude-sonnet-5-5-high" if ("claude" in best_group or "3p" in best_group) else "gemini-3.8-flash-high")
             )
+            elements.append({
+                "tag": "markdown",
+                "text_size": "notation",
+                "content": f"<font color='grey'>💡 当前余量最高推荐：`{rec_model}`</font>",
+            })
             best_model_btn = {
                 "tag": "button",
-                "text": {"tag": "plain_text", "content": f"⚡ 一键切高余量 ({rec_model})"},
+                "text": {"tag": "plain_text", "content": "⚡ 一键切高余量"},
                 "type": "default",
+                "size": "small",
+                "width": "fill",
                 "value": {"action": "switch_model", "model": rec_model}
             }
 
-    quota_actions = []
+    quota_cols = []
     if desktop_not_running:
-        quota_actions.append({
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": "🚀 启动 Antigravity"},
-            "type": "primary",
-            "value": {"action": "launch_desktop_app", "source": "quota"},
+        quota_cols.append({
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+                {
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": "🚀 启动 Antigravity"},
+                    "type": "primary",
+                    "size": "small",
+                    "width": "fill",
+                    "value": {"action": "launch_desktop_app", "source": "quota"},
+                }
+            ],
         })
-    quota_actions.extend([
+    best_model_btn["size"] = "small"
+    best_model_btn["width"] = "fill"
+    quota_cols.extend([
         {
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": "🔄 刷新额度配额"},
-            "type": "default" if desktop_not_running else "primary",
-            "value": {"action": "refresh_quota"}
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+                {
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": "🔄 刷新配额"},
+                    "type": "default" if desktop_not_running else "primary",
+                    "size": "small",
+                    "width": "fill",
+                    "value": {"action": "refresh_quota"}
+                }
+            ],
         },
-        best_model_btn,
+        {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [best_model_btn],
+        },
     ])
 
+    elements.append({"tag": "hr"})
     elements.append({
-        "tag": "hr"
-    })
-    elements.append({
-        "tag": "action",
-        "layout": "flow",
-        "actions": quota_actions
+        "tag": "column_set",
+        "flex_mode": "trisect" if len(quota_cols) == 3 else "bisect",
+        "horizontal_spacing": "small",
+        "columns": quota_cols,
     })
     
     elements.append(create_footer())
@@ -337,17 +368,17 @@ def build_context_card(stats):
     elements = [
         {
             "tag": "markdown",
-            "content": f"🤖 **当前模型**：`{model}`\n💬 **会话 ID**：`{conv_id}` (`{steps_count}` 步历史步骤)"
+            "content": f"🤖 **模型**：`{model}`\n💬 **会话**：`{conv_id}`（{steps_count} 步）"
         },
         {"tag": "hr"},
         {
             "tag": "markdown",
-            "content": f"⚡ **总体上下文用量 (Total Usage)**\n`{format_k(total_tokens)} / {format_k(max_tokens)} tokens` (**{total_pct}%**)\n{bar_str}"
+            "content": f"⚡ **总体用量**：`{format_k(total_tokens)} / {format_k(max_tokens)}`（**{total_pct}%**）\n{bar_str}"
         },
-        {"tag": "hr"},
         {
             "tag": "column_set",
-            "flex_mode": "none",
+            "flex_mode": "bisect",
+            "horizontal_spacing": "small",
             "columns": [
                 {
                     "tag": "column",
@@ -356,7 +387,7 @@ def build_context_card(stats):
                     "elements": [
                         {
                             "tag": "markdown",
-                            "content": f"👤 **User Messages**\n`{format_k(user_tokens)}` tokens (**{user_pct}%**)"
+                            "content": f"👤 **用户消息**\n`{format_k(user_tokens)}`（**{user_pct}%**）"
                         }
                     ]
                 },
@@ -367,7 +398,7 @@ def build_context_card(stats):
                     "elements": [
                         {
                             "tag": "markdown",
-                            "content": f"🤖 **Agent Responses**\n`{format_k(agent_tokens)}` tokens (**{agent_pct}%**)"
+                            "content": f"🤖 **模型回复**\n`{format_k(agent_tokens)}`（**{agent_pct}%**）"
                         }
                     ]
                 }
@@ -375,7 +406,8 @@ def build_context_card(stats):
         },
         {
             "tag": "column_set",
-            "flex_mode": "none",
+            "flex_mode": "bisect",
+            "horizontal_spacing": "small",
             "columns": [
                 {
                     "tag": "column",
@@ -384,7 +416,7 @@ def build_context_card(stats):
                     "elements": [
                         {
                             "tag": "markdown",
-                            "content": f"🛠️ **Tool Calls**\n`{format_k(tool_tokens)}` tokens (**{tool_pct}%**)"
+                            "content": f"🛠️ **工具调用**\n`{format_k(tool_tokens)}`（**{tool_pct}%**）"
                         }
                     ]
                 },
@@ -395,7 +427,7 @@ def build_context_card(stats):
                     "elements": [
                         {
                             "tag": "markdown",
-                            "content": f"🟩 **Free Space**\n`{format_k(free_tokens)}` tokens (**{free_pct}%**)"
+                            "content": f"🟩 **剩余容量**\n`{format_k(free_tokens)}`（**{free_pct}%**）"
                         }
                     ]
                 }
@@ -403,29 +435,58 @@ def build_context_card(stats):
         },
         {"tag": "hr"},
         {
-            "tag": "action",
-            "actions": [
+            "tag": "column_set",
+            "flex_mode": "trisect",
+            "horizontal_spacing": "small",
+            "columns": [
                 {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "🔄 刷新数据"},
-                    "type": "primary",
-                    "value": {"action": "user_choice", "choice": "/context", "label": "刷新数据"}
+                    "tag": "column",
+                    "width": "weighted",
+                    "weight": 1,
+                    "elements": [
+                        {
+                            "tag": "button",
+                            "text": {"tag": "plain_text", "content": "🔄 刷新"},
+                            "type": "primary",
+                            "size": "small",
+                            "width": "fill",
+                            "value": {"action": "user_choice", "choice": "/context", "label": "刷新数据"}
+                        }
+                    ]
                 },
                 {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "🧹 清空上下文"},
-                    "type": "danger",
-                    "confirm": {
-                        "title": {"tag": "plain_text", "content": "确认清空当前对话上下文"},
-                        "text": {"tag": "plain_text", "content": "清空后将开启全新对话（项目长效记忆胶囊不受影响），确定继续吗？"}
-                    },
-                    "value": {"action": "user_choice", "choice": "/clear", "label": "清空上下文"}
+                    "tag": "column",
+                    "width": "weighted",
+                    "weight": 1,
+                    "elements": [
+                        {
+                            "tag": "button",
+                            "text": {"tag": "plain_text", "content": "🎛️ 换模型"},
+                            "type": "default",
+                            "size": "small",
+                            "width": "fill",
+                            "value": {"action": "user_choice", "choice": "/model", "label": "切换模型"}
+                        }
+                    ]
                 },
                 {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "🎛️ 切换模型"},
-                    "type": "default",
-                    "value": {"action": "user_choice", "choice": "/model", "label": "切换模型"}
+                    "tag": "column",
+                    "width": "weighted",
+                    "weight": 1,
+                    "elements": [
+                        {
+                            "tag": "button",
+                            "text": {"tag": "plain_text", "content": "🧹 清空"},
+                            "type": "danger",
+                            "size": "small",
+                            "width": "fill",
+                            "confirm": {
+                                "title": {"tag": "plain_text", "content": "确认清空当前对话上下文"},
+                                "text": {"tag": "plain_text", "content": "清空后将开启全新对话（项目长效记忆胶囊不受影响），确定继续吗？"}
+                            },
+                            "value": {"action": "user_choice", "choice": "/clear", "label": "清空上下文"}
+                        }
+                    ]
                 }
             ]
         },
@@ -436,7 +497,7 @@ def build_context_card(stats):
         "config": {"wide_screen_mode": True},
         "header": {
             "template": header_template,
-            "title": {"content": "🧠 上下文容量看板 (Context Usage)", "tag": "plain_text"}
+            "title": {"content": "🧠 上下文容量看板", "tag": "plain_text"}
         },
         "elements": elements
     }
