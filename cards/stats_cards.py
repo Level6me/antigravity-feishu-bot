@@ -142,7 +142,7 @@ def build_quota_card(quota_data):
     except Exception:
         desktop_mode = False
     account_email = get_antigravity_account()
-    source_label = "实时同步自 Antigravity 桌面端 LS" if desktop_mode else "实时同步自本地 LSP"
+    source_label = "实时配额"
     header_content = f"⚡ **Google AI Pro 额度大盘** ({source_label})"
     if account_email:
         header_content += f"\n👤 **当前登录账号**: `{account_email}`"

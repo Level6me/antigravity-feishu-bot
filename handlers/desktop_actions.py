@@ -289,7 +289,7 @@ def handle_desktop_card_action(
             await save_session_async(chat_id, sdata)
             d_cid = res.get("desktop_conv_id") or ""
             notice = (
-                f"已发起新桌面端接力会话 `{d_cid[:8]}`（通道：`{res.get('transport')}`）"
+                f"已发起新桌面会话 `{d_cid[:8]}`"
                 if d_cid
                 else f"已生成桌面端接力文件：`{res.get('handoff_file')}`"
             )
@@ -326,7 +326,7 @@ def handle_desktop_card_action(
             )
             await save_session_async(chat_id, sdata)
             if res.get("ok"):
-                notice = f"已向桌面端发送续聊指令（通道：`{res.get('transport')}`）"
+                notice = "已发送续聊指令"
                 lvl = "success"
             else:
                 notice = res.get("reason") or "发送失败"

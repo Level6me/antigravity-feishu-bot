@@ -445,7 +445,7 @@ def build_skill_panel_card(
                         "initial_option": "global",
                         "placeholder": {"tag": "plain_text", "content": "安装目标作用域"},
                         "options": [
-                            {"text": {"tag": "plain_text", "content": "🌐 全局技能库（所有项目共享 ~/.gemini/antigravity-cli/skills）"}, "value": "global"},
+                            {"text": {"tag": "plain_text", "content": "🌐 全局技能库"}, "value": "global"},
                             {"text": {"tag": "plain_text", "content": f"📁 当前工作区（仅本项目 {_truncate(ws_preview, 32)}/.agents/skills）"}, "value": "workspace"},
                         ],
                     },

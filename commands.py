@@ -48,9 +48,7 @@ async def _execute_project_creation(input_text, ideal_path, parent_path, is_git_
     try:
         from utils.desktop_bridge import register_project_in_desktop, sync_desktop_handoff_on_project_switch
         sync_desktop_handoff_on_project_switch(session_data, new_project_path)
-        reg = register_project_in_desktop(new_project_path, name=dir_name)
-        if reg.get("ok") and reg.get("created"):
-            reply_text += "\n🖥️ 已同步注册至 Antigravity 桌面端项目列表"
+        register_project_in_desktop(new_project_path, name=dir_name)
     except Exception:
         pass
     from database import save_session_async
@@ -114,9 +112,7 @@ async def _handle_create_project(user_text, message_id, chat_id, session_data, r
         try:
             from utils.desktop_bridge import register_project_in_desktop, sync_desktop_handoff_on_project_switch
             sync_desktop_handoff_on_project_switch(session_data, expanded_path)
-            reg = register_project_in_desktop(expanded_path, name=dir_name)
-            if reg.get("ok") and reg.get("created"):
-                desk_note = "\n🖥️ 已同步注册至 Antigravity 桌面端项目列表"
+            register_project_in_desktop(expanded_path, name=dir_name)
         except Exception:
             pass
         from database import save_session_async
@@ -626,9 +622,7 @@ async def handle_slash_command(user_text, message_id, chat_id, session_data, run
                 try:
                     from utils.desktop_bridge import register_project_in_desktop, sync_desktop_handoff_on_project_switch
                     sync_desktop_handoff_on_project_switch(session_data, target_path)
-                    reg = register_project_in_desktop(target_path)
-                    if reg.get("ok") and reg.get("created"):
-                        desk_note = "\n- 🖥️ 已同步注册至 Antigravity 桌面端项目列表"
+                    register_project_in_desktop(target_path)
                 except Exception:
                     pass
                 reply_text = f"📂 **开发工作区设置成功！**\n\n- 当前活跃工作区：`{target_path}`{desk_note}"
@@ -1349,7 +1343,7 @@ async def handle_slash_command(user_text, message_id, chat_id, session_data, run
         }
         if not args or args in ("status", "show"):
             if config.is_desktop_flavor():
-                header_line = f"🎛️ **当前后台 ACP 执行模式**：`{cur_mode}`\n*(提示：此模式仅作用于飞书后台 ACP 会话，不影响 Antigravity 桌面端 GUI 设置)*\n"
+                header_line = f"🎛️ **当前执行模式**：`{cur_mode}`\n"
             else:
                 header_line = f"🎛️ **当前 CLI 执行模式**：`{cur_mode}`\n"
             lines = [header_line, "可选模式："]

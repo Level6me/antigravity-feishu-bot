@@ -151,7 +151,7 @@ def build_typesafe_config_card(
         {"tag": "hr"},
         {
             "tag": "markdown",
-            "content": "⚙️ **系统配置与无痕凭据管理**（通过内联表单直写 `.env`，聊天记录零明文残留）："
+            "content": "⚙️ **系统配置**："
         },
         {
             "tag": "action",

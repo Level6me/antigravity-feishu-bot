@@ -115,7 +115,8 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
             card = stats_cards.build_quota_card(data)
             card_str = json.dumps(card, ensure_ascii=False)
             self.assertIn("desktop-user@example.com", card_str)
-            self.assertIn("Antigravity 桌面端 LS", card_str)
+            self.assertIn("实时配额", card_str)
+            self.assertNotIn("Antigravity 桌面端 LS", card_str)
 
     def test_quota_unwrapped_groups_and_desktop_log_check_and_cli_isolation(self) -> None:
         import config
@@ -261,7 +262,8 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
 
                     h_mode, _ = await commands.handle_slash_command("/mode", "m2", "oc_1", {}, {}, {}, None)
                     self.assertTrue(h_mode)
-                    self.assertIn("不影响 Antigravity 桌面端 GUI", sent_texts[-1])
+                    self.assertIn("当前执行模式", sent_texts[-1])
+                    self.assertNotIn("不影响 Antigravity 桌面端 GUI", sent_texts[-1])
 
                     h_desk, _ = await commands.handle_slash_command("/desktop status", "m3", "oc_1", {}, {}, {}, None)
                     self.assertTrue(h_desk)
@@ -280,12 +282,14 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
                 },
             )
             st_str = json.dumps(status_card, ensure_ascii=False)
-            self.assertIn("Antigravity 桌面端", st_str)
-            self.assertIn("127.0.0.1:45678", st_str)
+            self.assertIn("桌面端连接", st_str)
+            self.assertNotIn("独立 PM2 桌面模式", st_str)
+            self.assertIn("🟢 在线", st_str)
 
             help_card = sys_cards.build_help_card(is_admin_user=True)
             help_str = json.dumps(help_card, ensure_ascii=False)
-            self.assertIn("Antigravity 桌面端模式", help_str)
+            self.assertIn("/desktop", help_str)
+            self.assertNotIn("已适配桌面端", help_str)
             self.assertIn("/screen", help_str)
 
     def test_executor_hydrates_truncated_compact_transcript_from_full(self) -> None:

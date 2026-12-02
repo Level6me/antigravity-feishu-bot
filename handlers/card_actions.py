@@ -1424,9 +1424,7 @@ def _do_p2_card_action_trigger_impl(data: P2CardActionTrigger) -> P2CardActionTr
             try:
                 from utils.desktop_bridge import register_project_in_desktop, sync_desktop_handoff_on_project_switch
                 sync_desktop_handoff_on_project_switch(session_data, new_path)
-                reg = register_project_in_desktop(new_path)
-                if reg.get("ok") and reg.get("created"):
-                    notice_txt += "（已同步注册至 Antigravity 桌面端）"
+                register_project_in_desktop(new_path)
             except Exception:
                 pass
             recent = list(session_data.get("recent_projects", []))
@@ -1489,10 +1487,6 @@ def _do_p2_card_action_trigger_impl(data: P2CardActionTrigger) -> P2CardActionTr
                 pass
             proj_name = os.path.basename(str(target_path)) or target_path
             notes = ["后台已预热会话"]
-            if synced_to_desktop:
-                notes.append("已同步注册至桌面端")
-            if unlinked_desktop:
-                notes.append("已自动解绑旧项目桌面端会话")
             card = CardBuilder.build_dir_browser_card(
                 target_path,
                 recent,

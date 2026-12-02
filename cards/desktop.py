@@ -64,7 +64,7 @@ def build_desktop_panel_card(
     ls_badge = (
         f"🟢 LS 在线 (`{ls_addr}`)"
         if ls_online
-        else (f"🔴 LS 离线 (`{ls_addr}`)" if ls_addr else "⚪ 未检测到活跃 LS（本地目录模式）")
+        else (f"🔴 桌面端离线 (`{ls_addr}`)" if ls_addr else "⚪ 桌面端未连接")
     )
     bound_badge = f"🔗 已绑定 `{bound_conv_id[:8]}`" if bound_conv_id else "🔗 未绑定会话"
     auto_badge = "自动拉取: 开" if auto_pull else "自动拉取: 关"
@@ -189,7 +189,7 @@ def build_desktop_panel_card(
 
         if not page_items:
             if f_norm == "project" and not current_project_id:
-                empty_msg = f"当前项目 `{current_project_name}` 尚未在 Antigravity 桌面端中注册，可前往 `/project` 点击「🖥️ 桌面端打开当前项目」或直接点击下方「🖥️ 接力新会话」。"
+                empty_msg = f"当前项目 `{current_project_name}` 暂无桌面会话，可在 `/project` 点击「🖥️ 桌面打开」或下方「🖥️ 接力新会话」。"
             elif total_cnt == 0:
                 empty_msg = "未发现 Antigravity 桌面端会话记录，可点击下方「🖥️ 接力新会话」发起。"
             else:

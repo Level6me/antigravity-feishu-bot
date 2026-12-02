@@ -276,8 +276,6 @@ def build_help_card(is_admin_user: bool = False, plugins=None, active_tab: str =
         desktop_mode = False
 
     intro_text = "🤖 **欢迎使用 Antigravity 智能助理控制台！**\n点击下方分类标签毫秒级切换视图，或点击底部按钮一键唤起面板："
-    if desktop_mode:
-        intro_text += "\n🖥️ *当前运行形态：**Antigravity 桌面端模式**（`/quota` `/mcp` `/skills` `/agyplugin` `/brain` `/context` 已适配桌面端；`/mode` `/adddir` `/steer` 作用于后台 ACP 会话）*"
 
     elements = [
         {
@@ -524,15 +522,14 @@ def build_status_card(cpu, mem_mb, uptime_str, status, restarts, err_logs="", gi
     desktop_block = ""
     if bot_stats.get("bot_flavor") == "desktop":
         d_ls = bot_stats.get("desktop_ls") if isinstance(bot_stats.get("desktop_ls"), dict) else {}
-        host_mode = "原生 Sidecar 托管" if d_ls.get("sidecar_active") else "独立 PM2 桌面模式"
         ls_addr = d_ls.get("ls_address") or ""
         if d_ls.get("online"):
-            ls_line = f"🟢 在线 (`{ls_addr}`)"
+            ls_line = "🟢 在线"
         elif ls_addr:
-            ls_line = f"🔴 离线 (`{ls_addr}`)"
+            ls_line = "🔴 离线"
         else:
-            ls_line = "⚪ 未检测到活跃 LS"
-        desktop_block = f"\n**运行形态**：🖥️ Antigravity 桌面端（{host_mode}）\n**Desktop LS**：{ls_line}"
+            ls_line = "⚪ 未连接"
+        desktop_block = f"\n**桌面端连接**：{ls_line}"
 
     elements = [
         {
