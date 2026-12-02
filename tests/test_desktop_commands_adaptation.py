@@ -596,13 +596,13 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
             self.assertNotIn("跟随桌面端", s_desk)
             self.assertIn("🖥️ 桌面打开", s_desk)
             self.assertIn("open_project_in_desktop", s_desk)
-            # Verify top buttons are laid out as two clean 2-column bisect rows (2x2 grid)
-            top_bisect_rows = [
-                el for el in card_desk["body"]["elements"][1:3]
-                if el.get("tag") == "column_set" and el.get("flex_mode") == "bisect"
-            ]
-            self.assertEqual(len(top_bisect_rows), 2)
-            self.assertEqual([len(r["columns"]) for r in top_bisect_rows], [2, 2])
+            # Verify top buttons are a single clean 2-column bisect row (without 项目根目录 / 桌面会话)
+            top_row = card_desk["body"]["elements"][1]
+            self.assertEqual(top_row.get("tag"), "column_set")
+            self.assertEqual(top_row.get("flex_mode"), "bisect")
+            self.assertEqual(len(top_row["columns"]), 2)
+            self.assertNotIn("⚙️ 项目根目录", s_desk)
+            self.assertNotIn("💬 桌面会话", s_desk)
 
             # 1b. Feishu -> Desktop: register_project_in_desktop writes official schema & is idempotent
             reg1 = desktop_bridge.register_project_in_desktop(proj_feishu_new, name="FeishuNewApp")

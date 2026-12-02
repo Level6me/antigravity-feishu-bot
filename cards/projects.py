@@ -81,7 +81,7 @@ def build_dir_browser_card(
     elements.append({"tag": "markdown", "content": header_md})
 
     if desktop_mode:
-        # 严格 2×2 等宽网格：第 1 行项目操作，第 2 行目录与桌面联动
+        # 精简单行双列等宽操作栏：新建/克隆 + 导入本地
         top_actions = [
             {
                 "tag": "button",
@@ -102,22 +102,6 @@ def build_dir_browser_card(
                     "form": "" if active_form == "import" else "import",
                     "page": 1,
                 },
-            },
-            {
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": "🔼 收起路径" if active_form == "root" else "⚙️ 项目根目录"},
-                "type": "primary" if active_form == "root" else "default",
-                "value": {
-                    "action": "toggle_project_form",
-                    "form": "" if active_form == "root" else "root",
-                    "page": recent_page,
-                },
-            },
-            {
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": "💬 桌面会话"},
-                "type": "default",
-                "value": {"action": "user_choice", "choice": "/desktop", "label": "查看桌面会话"},
             },
         ]
     else:
