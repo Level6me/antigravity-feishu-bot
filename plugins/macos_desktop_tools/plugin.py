@@ -361,6 +361,13 @@ class MacOSDesktopToolsPlugin(BasePlugin):
         if cmd not in ("/screen", "/clip", "/focus", "/awake", "/macnotify", "/machealth"):
             return False
 
+        if not config.is_desktop_flavor():
+            await self.send_reply_text_async(
+                message_id,
+                f"ℹ️ `{cmd}` 为 **Antigravity 桌面端专属指令**，当前机器人运行于 CLI 模式，暂未启用。",
+            )
+            return True
+
         if not is_admin(chat_id):
             await self.send_reply_text_async(message_id, f"🔒 `{cmd}` 仅管理员可用。")
             return True

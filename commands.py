@@ -45,6 +45,14 @@ async def _execute_project_creation(input_text, ideal_path, parent_path, is_git_
 
     session_data["project"] = new_project_path
     session_data.pop("pending_command", None)
+    try:
+        from utils.desktop_bridge import register_project_in_desktop, sync_desktop_handoff_on_project_switch
+        sync_desktop_handoff_on_project_switch(session_data, new_project_path)
+        reg = register_project_in_desktop(new_project_path, name=dir_name)
+        if reg.get("ok") and reg.get("created"):
+            reply_text += "\n🖥️ 已同步注册至 Antigravity 桌面端项目列表"
+    except Exception:
+        pass
     from database import save_session_async
     await save_session_async(chat_id, session_data)
     await asyncio.get_running_loop().run_in_executor(None, lambda: send_reply_sdk(message_id, reply_text))
@@ -92,11 +100,20 @@ async def _handle_create_project(user_text, message_id, chat_id, session_data, r
             session_data["recent_projects"] = recent_projects
             
         session_data.pop("pending_command", None)
+        dir_name = os.path.basename(expanded_path) or expanded_path
+        desk_note = ""
+        try:
+            from utils.desktop_bridge import register_project_in_desktop, sync_desktop_handoff_on_project_switch
+            sync_desktop_handoff_on_project_switch(session_data, expanded_path)
+            reg = register_project_in_desktop(expanded_path, name=dir_name)
+            if reg.get("ok") and reg.get("created"):
+                desk_note = "\n🖥️ 已同步注册至 Antigravity 桌面端项目列表"
+        except Exception:
+            pass
         from database import save_session_async
         await save_session_async(chat_id, session_data)
         
-        dir_name = os.path.basename(expanded_path) or expanded_path
-        reply_text = f"📂 已检测到现有项目目录，直接为您切换至该工作区：`{dir_name}`"
+        reply_text = f"📂 已检测到现有项目目录，直接为您切换至该工作区：`{dir_name}`{desk_note}"
         await asyncio.get_running_loop().run_in_executor(None, lambda: send_reply_sdk(message_id, reply_text))
         return True, user_text
 
@@ -596,7 +613,16 @@ async def handle_slash_command(user_text, message_id, chat_id, session_data, run
                 reply_text = f"❌ **路径设置失败！**\n\n您输入的路径不是有效目录：\n`{target_path}`"
             else:
                 session_data["project"] = target_path
-                reply_text = f"📂 **开发工作区设置成功！**\n\n- 当前活跃工作区：`{target_path}`"
+                desk_note = ""
+                try:
+                    from utils.desktop_bridge import register_project_in_desktop, sync_desktop_handoff_on_project_switch
+                    sync_desktop_handoff_on_project_switch(session_data, target_path)
+                    reg = register_project_in_desktop(target_path)
+                    if reg.get("ok") and reg.get("created"):
+                        desk_note = "\n- 🖥️ 已同步注册至 Antigravity 桌面端项目列表"
+                except Exception:
+                    pass
+                reply_text = f"📂 **开发工作区设置成功！**\n\n- 当前活跃工作区：`{target_path}`{desk_note}"
                 
             session_data.pop("pending_command", None)
             await save_session_async(chat_id, session_data)
@@ -1833,6 +1859,15 @@ async def handle_slash_command(user_text, message_id, chat_id, session_data, run
         return True, user_text
 
     elif first_word.lower() == "/desktop":
+        if not config.is_desktop_flavor():
+            await asyncio.get_running_loop().run_in_executor(
+                None,
+                lambda: send_reply_sdk(
+                    message_id,
+                    "ℹ️ `/desktop` 为 **Antigravity 桌面端专属指令**，当前机器人运行于 CLI 模式，暂未启用。",
+                ),
+            )
+            return True, user_text
         if not (is_admin(chat_id) or has_scope(chat_id, SCOPE_PROJECT)):
             await asyncio.get_running_loop().run_in_executor(
                 None, lambda: send_reply_sdk(message_id, "🔒 权限不足：当前会话无桌面端接力权限 (`SCOPE_PROJECT`)。")
@@ -1847,6 +1882,7 @@ async def handle_slash_command(user_text, message_id, chat_id, session_data, run
             list_desktop_conversations,
             list_desktop_native_schedules,
             probe_desktop_ls_health,
+            resolve_desktop_project_id,
             search_desktop_conversations,
         )
 
@@ -1884,6 +1920,10 @@ async def handle_slash_command(user_text, message_id, chat_id, session_data, run
 
         if not raw_arg or sub_head in ("list", "panel"):
             loop = asyncio.get_running_loop()
+            cur_proj = str(session_data.get("project") or "").strip()
+            has_proj = bool(cur_proj and cur_proj not in ("默认", "Default") and os.path.isdir(cur_proj))
+            cur_proj_name = os.path.basename(cur_proj) if has_proj else ""
+            cur_proj_id = (await loop.run_in_executor(None, lambda: resolve_desktop_project_id(cur_proj))) if has_proj else ""
             convs = await loop.run_in_executor(None, lambda: list_desktop_conversations(limit=40))
             ls_health = await loop.run_in_executor(None, lambda: probe_desktop_ls_health(timeout=0.3))
             bound_cid = str(link.get("desktop_conv_id") or "").strip()
@@ -1896,6 +1936,8 @@ async def handle_slash_command(user_text, message_id, chat_id, session_data, run
                 ls_health=ls_health,
                 auto_pull=bool(session_data.get("desktop_auto_pull")),
                 notify_on=bool(session_data.get("desktop_notify")),
+                current_project_name=cur_proj_name,
+                current_project_id=cur_proj_id,
             )
             await loop.run_in_executor(None, lambda: send_interactive_card_sdk(message_id, panel_card))
             return True, user_text
@@ -2064,6 +2106,15 @@ async def handle_slash_command(user_text, message_id, chat_id, session_data, run
         return True, user_text
 
     elif first_word.lower() in ("/pull", "/pull-desktop"):
+        if not config.is_desktop_flavor():
+            await asyncio.get_running_loop().run_in_executor(
+                None,
+                lambda: send_reply_sdk(
+                    message_id,
+                    f"ℹ️ `{first_word}` 为 **Antigravity 桌面端专属指令**，当前机器人运行于 CLI 模式，暂未启用。",
+                ),
+            )
+            return True, user_text
         if not (is_admin(chat_id) or has_scope(chat_id, SCOPE_PROJECT)):
             await asyncio.get_running_loop().run_in_executor(
                 None, lambda: send_reply_sdk(message_id, "🔒 权限不足：当前会话无桌面端同步权限 (`SCOPE_PROJECT`)。")

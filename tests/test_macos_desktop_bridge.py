@@ -167,6 +167,7 @@ class TestDesktopBidirectionalBridge(unittest.TestCase):
                  patch("commands.send_interactive_card_sdk", side_effect=lambda mid, card: sent_cards.append(card)), \
                  patch("commands.save_session_async", return_value=None), \
                  patch.dict(os.environ, {
+                     "FEISHU_BOT_FLAVOR": "desktop",
                      "ANTIGRAVITY_DESKTOP_HOME": self.desktop_home,
                      "ANTIGRAVITY_CONFIG_DIR": self.cfg_dir,
                  }, clear=False):

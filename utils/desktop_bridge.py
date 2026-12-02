@@ -172,30 +172,238 @@ def _decode_file_uri(raw_uri: str) -> str:
     return uri
 
 
+def _extract_project_paths_from_entry(item: Any) -> List[str]:
+    """Extract normalized folder paths from Antigravity 2.0 `projectResources.resources[].folderUri` or legacy keys."""
+    if not isinstance(item, dict):
+        return []
+    raw_uris: List[str] = []
+
+    # 1. Official Antigravity 2.0 schema: ~/.gemini/config/projects/<uuid>.json
+    pr = item.get("projectResources")
+    if isinstance(pr, dict):
+        resources = pr.get("resources")
+        if isinstance(resources, list):
+            for res in resources:
+                if not isinstance(res, dict):
+                    continue
+                for rk in ("folderUri", "uri", "path", "workspacePath"):
+                    val = str(res.get(rk) or "").strip()
+                    if val:
+                        raw_uris.append(val)
+                        break
+
+    # 2. Legacy / flat schema keys
+    for fk in ("folderUri", "path", "workspacePath", "uri", "rootPath"):
+        val = str(item.get(fk) or "").strip()
+        if val:
+            raw_uris.append(val)
+
+    paths: List[str] = []
+    for raw in raw_uris:
+        decoded = _decode_file_uri(raw)
+        if not decoded:
+            continue
+        abs_p = os.path.abspath(os.path.expanduser(decoded))
+        if abs_p not in paths:
+            paths.append(abs_p)
+    return paths
+
+
+def list_desktop_projects() -> List[Dict[str, Any]]:
+    """Discover projects registered in Antigravity Desktop (`~/.gemini/config/projects/*.json`, `projects.json`, `workspaces.json`)."""
+    desktop_home = config.get_antigravity_desktop_home()
+    config_dir = config.get_antigravity_config_dir()
+    found: List[Dict[str, Any]] = []
+    seen_real: set[str] = set()
+
+    def _collect_item(item: Any, source_file: str = "") -> None:
+        if not isinstance(item, dict):
+            return
+        pid = str(item.get("id") or item.get("projectId") or "").strip()
+        for p_path in _extract_project_paths_from_entry(item):
+            if not os.path.isdir(p_path):
+                continue
+            real_p = os.path.realpath(p_path)
+            if real_p in seen_real:
+                continue
+            seen_real.add(real_p)
+            name = str(item.get("name") or item.get("displayName") or os.path.basename(p_path) or p_path).strip()
+            found.append({
+                "id": pid,
+                "name": name,
+                "path": p_path,
+                "real_path": real_p,
+                "source_file": source_file,
+            })
+
+    # 1. Official Antigravity 2.0 per-project JSON files: ~/.gemini/config/projects/<uuid>.json
+    cfg_projects_dir = os.path.join(config_dir, "projects")
+    if os.path.isdir(cfg_projects_dir):
+        try:
+            for entry in sorted(os.listdir(cfg_projects_dir)):
+                if not entry.endswith(".json"):
+                    continue
+                fp = os.path.join(cfg_projects_dir, entry)
+                pdata = _load_json_safe(fp)
+                if isinstance(pdata, dict):
+                    _collect_item(pdata, source_file=fp)
+        except Exception:
+            pass
+
+    # 2. Legacy / desktop home registry files
+    for fname in ("projects.json", "workspaces.json"):
+        fp = os.path.join(desktop_home, fname)
+        pdata = _load_json_safe(fp)
+        if isinstance(pdata, dict):
+            items = pdata.get("projects") if isinstance(pdata.get("projects"), list) else (
+                pdata.get("workspaces") if isinstance(pdata.get("workspaces"), list) else list(pdata.values())
+            )
+        elif isinstance(pdata, list):
+            items = pdata
+        else:
+            items = []
+        for it in items:
+            _collect_item(it, source_file=fp)
+
+    return found
+
+
+def register_project_in_desktop(project_path: str, name: str = "") -> Dict[str, Any]:
+    """Idempotently register a local project directory into Antigravity 2.0 Desktop (`~/.gemini/config/projects/<uuid>.json`).
+
+    Strictly active only in Desktop flavor (`config.is_desktop_flavor()`); CLI mode is untouched.
+    """
+    if not config.is_desktop_flavor():
+        return {"ok": False, "skipped": True, "reason": "cli_flavor"}
+
+    raw_p = (project_path or "").strip()
+    if not raw_p or raw_p in ("默认", "Default", "/"):
+        return {"ok": False, "skipped": True, "reason": "invalid_path"}
+    abs_p = os.path.abspath(os.path.expanduser(raw_p))
+    if not os.path.isdir(abs_p):
+        return {"ok": False, "skipped": False, "reason": f"目录不存在：{abs_p}"}
+    real_p = os.path.realpath(abs_p)
+
+    # Check if already registered in Desktop (idempotent)
+    for existing in list_desktop_projects():
+        if existing.get("real_path") == real_p:
+            return {
+                "ok": True,
+                "created": False,
+                "id": existing.get("id") or "",
+                "name": existing.get("name") or os.path.basename(abs_p),
+                "path": existing.get("path") or abs_p,
+                "file": existing.get("source_file") or "",
+            }
+
+    import tempfile
+    import uuid
+
+    proj_id = str(uuid.uuid4())
+    proj_name = (name or os.path.basename(abs_p) or "Project").strip()
+    folder_uri = "file://" + urllib.parse.quote(abs_p, safe="/")
+    payload = {
+        "id": proj_id,
+        "name": proj_name,
+        "projectResources": {
+            "resources": [
+                {
+                    "folderUri": folder_uri,
+                }
+            ]
+        },
+    }
+
+    projects_dir = os.path.join(config.get_antigravity_config_dir(), "projects")
+    out_path = os.path.join(projects_dir, f"{proj_id}.json")
+    try:
+        os.makedirs(projects_dir, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".proj_", suffix=".json", dir=projects_dir)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+                f.write("\n")
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, out_path)
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+        log.info(f"[DesktopBridge] Registered Feishu project into Antigravity Desktop: {proj_name} ({proj_id}) -> {abs_p}")
+        return {
+            "ok": True,
+            "created": True,
+            "id": proj_id,
+            "name": proj_name,
+            "path": abs_p,
+            "file": out_path,
+        }
+    except Exception as exc:
+        log.warning(f"[DesktopBridge] Failed to register project in Desktop ({abs_p}): {exc}")
+        return {"ok": False, "created": False, "reason": str(exc)}
+
+
+def sync_desktop_handoff_on_project_switch(session_data: Dict[str, Any], new_project_path: str) -> bool:
+    """Clear stale `desktop_handoff` binding if user switched `/project` to a different workspace.
+    Returns True if a cross-project desktop binding was automatically unlinked."""
+    if not isinstance(session_data, dict):
+        return False
+    link = session_data.get("desktop_handoff")
+    if not isinstance(link, dict) or not link:
+        return False
+    old_dir = str(link.get("project_dir") or "").strip()
+    new_dir = str(new_project_path or "").strip()
+    if not old_dir or not new_dir or new_dir in ("默认", "Default"):
+        return False
+    try:
+        old_real = os.path.realpath(os.path.abspath(os.path.expanduser(old_dir)))
+        new_real = os.path.realpath(os.path.abspath(os.path.expanduser(new_dir)))
+    except Exception:
+        old_real, new_real = old_dir, new_dir
+    if old_real != new_real:
+        session_data.pop("desktop_handoff", None)
+        return True
+    return False
+
+
+def open_project_in_desktop_app(project_path: str) -> Tuple[bool, str]:
+    """Ensure project is registered in Antigravity Desktop and open it inside macOS Antigravity.app."""
+    if not config.is_desktop_flavor():
+        return False, "仅在 Antigravity 桌面端模式下支持在桌面端打开项目。"
+    target = os.path.abspath(os.path.expanduser((project_path or "").strip()))
+    if not target or not os.path.isdir(target):
+        return False, f"项目目录不存在：`{target}`"
+    # Ensure it appears in Antigravity Desktop project list
+    register_project_in_desktop(target)
+    if sys.platform != "darwin":
+        return False, f"已同步注册项目配置；当前宿主机非 macOS（`{sys.platform}`），无法调用 `open -a Antigravity`。"
+    try:
+        proc = subprocess.run(
+            ["open", "-a", "Antigravity", target],
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+        if proc.returncode == 0:
+            return True, f"已在 Antigravity 桌面端打开并同步：`{os.path.basename(target) or target}`"
+        err = (proc.stderr or proc.stdout or "open 命令失败").strip()[:200]
+        return False, f"在桌面端打开失败：{err}"
+    except Exception as exc:
+        return False, f"在桌面端打开异常：{exc}"
+
+
 def resolve_desktop_project_id(project_dir: str = "") -> str:
     """Best-effort resolution from physical workspace path to Antigravity Desktop `projectId`."""
     target_real = os.path.realpath(os.path.abspath(project_dir)) if project_dir and os.path.isdir(project_dir) else ""
     config_dir = config.get_antigravity_config_dir()
-    desktop_home = config.get_antigravity_desktop_home()
 
-    # 1. Inspect local desktop project registry files if present (strict workspace path match)
+    # 1. Inspect local desktop project registry files (official ~/.gemini/config/projects/*.json + legacy)
     if target_real:
-        for fname in ("projects.json", "workspaces.json"):
-            pdata = _load_json_safe(os.path.join(desktop_home, fname))
-            if isinstance(pdata, dict):
-                items = pdata.get("projects") if isinstance(pdata.get("projects"), list) else list(pdata.values())
-            elif isinstance(pdata, list):
-                items = pdata
-            else:
-                items = []
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                p_uri = _decode_file_uri(str(item.get("path") or item.get("workspacePath") or item.get("uri") or ""))
-                if p_uri and os.path.isdir(p_uri) and os.path.realpath(p_uri) == target_real:
-                    pid = str(item.get("id") or item.get("projectId") or "").strip()
-                    if pid:
-                        return pid
+        for dp in list_desktop_projects():
+            if dp.get("real_path") == target_real and dp.get("id"):
+                return str(dp["id"]).strip()
 
     # 2. Inspect `~/.gemini/config/config.json` sidecar projectId entries (only fallback when target_real unspecified)
     cfg_data = _load_json_safe(os.path.join(config_dir, "config.json"))

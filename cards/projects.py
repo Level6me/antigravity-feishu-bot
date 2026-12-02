@@ -46,31 +46,59 @@ def build_dir_browser_card(
         header_md += f"\n\n💡 {notice}"
     elements.append({"tag": "markdown", "content": header_md})
 
+    top_actions = [
+        {
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": "🔼 收起新建框" if active_form == "create" else "➕ 新建 / 克隆项目"},
+            "type": "primary" if active_form != "create" else "default",
+            "value": {
+                "action": "toggle_project_form",
+                "form": "" if active_form == "create" else "create",
+                "page": recent_page,
+            },
+        },
+        {
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": "🔼 收起路径框" if active_form == "root" else "⚙️ 设置根目录"},
+            "type": "default" if active_form != "root" else "primary",
+            "value": {
+                "action": "toggle_project_form",
+                "form": "" if active_form == "root" else "root",
+                "page": recent_page,
+            },
+        },
+    ]
+
+    desktop_mode = False
+    desktop_real_paths = set()
+    desktop_projects = []
+    try:
+        import config as _cfg
+        desktop_mode = _cfg.is_desktop_flavor()
+        if desktop_mode:
+            from utils.desktop_bridge import list_desktop_projects
+            desktop_projects = list_desktop_projects()
+            desktop_real_paths = {dp["real_path"] for dp in desktop_projects if dp.get("real_path")}
+            if active_project_path and os.path.isdir(str(active_project_path)):
+                top_actions.append({
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": "🖥️ 桌面端打开当前项目"},
+                    "type": "default",
+                    "value": {"action": "open_project_in_desktop", "path": str(active_project_path)},
+                })
+            top_actions.append({
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "💬 查看桌面会话"},
+                "type": "default",
+                "value": {"action": "user_choice", "choice": "/desktop", "label": "查看桌面会话"},
+            })
+    except Exception:
+        desktop_mode = False
+
     elements.append({
         "tag": "action",
         "layout": "flow",
-        "actions": [
-            {
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": "🔼 收起新建框" if active_form == "create" else "➕ 新建 / 克隆项目"},
-                "type": "primary" if active_form != "create" else "default",
-                "value": {
-                    "action": "toggle_project_form",
-                    "form": "" if active_form == "create" else "create",
-                    "page": recent_page,
-                },
-            },
-            {
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": "🔼 收起路径框" if active_form == "root" else "⚙️ 设置根目录"},
-                "type": "default" if active_form != "root" else "primary",
-                "value": {
-                    "action": "toggle_project_form",
-                    "form": "" if active_form == "root" else "root",
-                    "page": recent_page,
-                },
-            },
-        ],
+        "actions": top_actions,
     })
 
     if active_form == "create":
@@ -164,13 +192,26 @@ def build_dir_browser_card(
             if os.path.exists(p) and os.path.isdir(p) and p != "/" and p not in scanned_map:
                 scanned_map[p] = os.path.basename(p) or p
 
+    # 桌面端模式下自动合并 Antigravity 桌面端已纳管的项目目录（CLI 端完全不触发）
+    if desktop_mode and desktop_projects:
+        existing_reals = {os.path.realpath(k) for k in scanned_map.keys()}
+        for dp in desktop_projects:
+            dp_path = dp.get("path") or ""
+            dp_real = dp.get("real_path") or ""
+            if not dp_path or (ignored_projects and dp_path in ignored_projects):
+                continue
+            if dp_real and dp_real not in existing_reals:
+                scanned_map[dp_path] = dp.get("name") or os.path.basename(dp_path) or dp_path
+                existing_reals.add(dp_real)
+
     recent_rank = {p: idx for idx, p in enumerate(recent_projects or [])}
 
     def _proj_sort_key(item):
         name, full_p = item
         is_act = 0 if full_p == active_project_path else 1
         rec_idx = recent_rank.get(full_p, 999)
-        return (is_act, rec_idx, name.lower())
+        is_desk = 0 if (desktop_mode and os.path.realpath(full_p) in desktop_real_paths) else 1
+        return (is_act, rec_idx, is_desk, name.lower())
 
     all_projects = sorted(
         [(nm, fp) for fp, nm in scanned_map.items()],
@@ -194,14 +235,16 @@ def build_dir_browser_card(
         for name, p in page_items:
             is_active = (p == active_project_path)
             is_recent = p in recent_rank and not is_active
+            is_desktop_proj = bool(desktop_mode and os.path.realpath(p) in desktop_real_paths)
+            desk_tag = " 🖥️" if is_desktop_proj else ""
             p_branch = _quick_git_branch(p)
             br_tag = f" `({p_branch})`" if p_branch else ""
             if is_active:
-                name_display = f"🌟 **{name} (当前活跃)**{br_tag}"
+                name_display = f"🌟 **{name} (当前活跃)**{desk_tag}{br_tag}"
             elif is_recent:
-                name_display = f"🕘 **{name}**{br_tag}"
+                name_display = f"🕘 **{name}**{desk_tag}{br_tag}"
             else:
-                name_display = f"📁 **{name}**{br_tag}"
+                name_display = f"📁 **{name}**{desk_tag}{br_tag}"
 
             columns = [
                 {

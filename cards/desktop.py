@@ -31,6 +31,8 @@ def build_desktop_panel_card(
     ls_health: Optional[Dict[str, Any]] = None,
     auto_pull: bool = False,
     notify_on: bool = False,
+    current_project_name: str = "",
+    current_project_id: str = "",
     notice: str = "",
     notice_level: str = "info",
 ) -> Dict[str, Any]:
@@ -103,7 +105,7 @@ def build_desktop_panel_card(
 
     # 3. Tab content
     if tab == "list":
-        f_norm = filter_mode if filter_mode in ("all", "running", "bound") else "all"
+        f_norm = filter_mode if filter_mode in ("all", "project", "running", "bound") else "all"
 
         if search_query:
             elements.append({
@@ -134,6 +136,11 @@ def build_desktop_panel_card(
                 for h in (search_hits or [])
             ]
         else:
+            proj_convs = [
+                c for c in all_convs
+                if (current_project_id and c.get("project_id") == current_project_id)
+                or (not current_project_id and bound_conv_id and c.get("id") == bound_conv_id)
+            ]
             filter_actions = [
                 {
                     "tag": "button",
@@ -141,6 +148,16 @@ def build_desktop_panel_card(
                     "type": "primary" if f_norm == "all" else "default",
                     "value": {"action": "desktop_filter", "filter": "all"},
                 },
+            ]
+            if current_project_name:
+                p_label = _truncate(current_project_name, 14)
+                filter_actions.append({
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": f"{'● ' if f_norm == 'project' else ''}📁 {p_label} ({len(proj_convs)})"},
+                    "type": "primary" if f_norm == "project" else "default",
+                    "value": {"action": "desktop_filter", "filter": "project"},
+                })
+            filter_actions.extend([
                 {
                     "tag": "button",
                     "text": {"tag": "plain_text", "content": f"{'● ' if f_norm == 'running' else ''}🟢 运行中 ({running_cnt})"},
@@ -153,10 +170,12 @@ def build_desktop_panel_card(
                     "type": "primary" if f_norm == "bound" else "default",
                     "value": {"action": "desktop_filter", "filter": "bound"},
                 },
-            ]
+            ])
             elements.append({"tag": "action", "layout": "flow", "actions": filter_actions})
 
-            if f_norm == "running":
+            if f_norm == "project":
+                items_source = proj_convs
+            elif f_norm == "running":
                 items_source = [c for c in all_convs if c.get("run_state") == "RUN_STATE_RUNNING"]
             elif f_norm == "bound":
                 items_source = [c for c in all_convs if bound_conv_id and c.get("id") == bound_conv_id]
@@ -168,11 +187,12 @@ def build_desktop_panel_card(
         page_items = items_source[(cur_page - 1) * _PAGE_SIZE : cur_page * _PAGE_SIZE]
 
         if not page_items:
-            empty_msg = (
-                "未发现 Antigravity 桌面端会话记录，可点击下方「🖥️ 新建桌面接力」发起。"
-                if total_cnt == 0
-                else "当前筛选/检索条件下没有匹配的桌面端会话。"
-            )
+            if f_norm == "project" and not current_project_id:
+                empty_msg = f"当前项目 `{current_project_name}` 尚未在 Antigravity 桌面端中注册，可前往 `/project` 点击「🖥️ 桌面端打开当前项目」或直接点击下方「🖥️ 接力新会话」。"
+            elif total_cnt == 0:
+                empty_msg = "未发现 Antigravity 桌面端会话记录，可点击下方「🖥️ 接力新会话」发起。"
+            else:
+                empty_msg = "当前筛选/检索条件下没有匹配的桌面端会话。"
             elements.append({"tag": "markdown", "content": f"ℹ️ *{empty_msg}*"})
         else:
             for idx, conv in enumerate(page_items, start=(cur_page - 1) * _PAGE_SIZE + 1):

@@ -1413,6 +1413,14 @@ def _do_p2_card_action_trigger_impl(data: P2CardActionTrigger) -> P2CardActionTr
                 os.makedirs(new_path, exist_ok=True)
                 notice_txt = f"已新建项目并切换至 `{clean_name}`"
             session_data["project"] = new_path
+            try:
+                from utils.desktop_bridge import register_project_in_desktop, sync_desktop_handoff_on_project_switch
+                sync_desktop_handoff_on_project_switch(session_data, new_path)
+                reg = register_project_in_desktop(new_path)
+                if reg.get("ok") and reg.get("created"):
+                    notice_txt += "（已同步注册至 Antigravity 桌面端）"
+            except Exception:
+                pass
             recent = list(session_data.get("recent_projects", []))
             if new_path in recent:
                 recent.remove(new_path)
@@ -1444,6 +1452,15 @@ def _do_p2_card_action_trigger_impl(data: P2CardActionTrigger) -> P2CardActionTr
         async def _do_select_project():
             session_data = await get_session_async(chat_id)
             session_data["project"] = target_path
+            unlinked_desktop = False
+            synced_to_desktop = False
+            try:
+                from utils.desktop_bridge import register_project_in_desktop, sync_desktop_handoff_on_project_switch
+                unlinked_desktop = sync_desktop_handoff_on_project_switch(session_data, target_path)
+                reg = register_project_in_desktop(target_path)
+                synced_to_desktop = bool(reg.get("ok") and reg.get("created"))
+            except Exception:
+                pass
             recent = list(session_data.get("recent_projects", []))
             if target_path in recent:
                 recent.remove(target_path)
@@ -1463,17 +1480,33 @@ def _do_p2_card_action_trigger_impl(data: P2CardActionTrigger) -> P2CardActionTr
             except Exception:
                 pass
             proj_name = os.path.basename(str(target_path)) or target_path
+            notes = ["后台已预热会话"]
+            if synced_to_desktop:
+                notes.append("已同步注册至桌面端")
+            if unlinked_desktop:
+                notes.append("已自动解绑旧项目桌面端会话")
             card = CardBuilder.build_dir_browser_card(
                 target_path,
                 recent,
                 recent_page=1,
                 workspace_root=session_data.get("workspace_root"),
                 ignored_projects=session_data.get("ignored_projects", []),
-                notice=f"当前工作区已切换为 `{proj_name}`（后台已预热会话）",
+                notice=f"当前工作区已切换为 `{proj_name}`（{'；'.join(notes)}）",
             )
             return card, "success", f"已切换至 {proj_name}"
 
         return _respond_card_sync_or_patch(_do_select_project, card_message_id, "项目切换成功！")
+
+    elif action_value.get("action") == "open_project_in_desktop":
+        import config as _cfg
+        if not _cfg.is_desktop_flavor():
+            return P2CardActionTriggerResponse({"toast": {"type": "info", "content": "ℹ️ 该操作仅在 Antigravity 桌面端模式下可用"}})
+        if not (is_admin(chat_id) or has_scope(chat_id, SCOPE_PROJECT)):
+            return P2CardActionTriggerResponse({"toast": {"type": "error", "content": "🔒 无工作区操作权限"}})
+        target_path = str(action_value.get("path") or "").strip()
+        from utils.desktop_bridge import open_project_in_desktop_app
+        ok, msg = open_project_in_desktop_app(target_path)
+        return P2CardActionTriggerResponse({"toast": {"type": "success" if ok else "error", "content": msg}})
 
     elif action_value.get("action") == "remove_project_from_list":
         target_path = action_value.get("path")

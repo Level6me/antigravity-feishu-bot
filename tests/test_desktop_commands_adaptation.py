@@ -452,13 +452,38 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
         with open(os.path.join(plug_dir, "manifest.json"), "r", encoding="utf-8") as f:
             manifest = json.load(f)
 
-        # 1. CLI flavor isolation: initialize must NOT start monitor thread
+        # 1. CLI flavor isolation: initialize must NOT start monitor thread & commands reply desktop-only notice
+        import commands
+        from cards import system as sys_cards
+        from handlers import desktop_actions
+
+        cli_texts = []
         with patch.dict(os.environ, {"FEISHU_BOT_FLAVOR": "cli"}, clear=True):
             cli_plug = MacOSDesktopToolsPlugin(plug_dir, manifest)
             cli_plug.initialize()
             self.assertIsNone(cli_plug._monitor_thread)
+            cli_plug.send_reply_text_async = lambda mid, txt: asyncio.sleep(0, result=cli_texts.append(txt))
 
-        # 2. macOS commands with mocked subprocess
+            async def _run_cli_blocked():
+                with patch("commands.is_admin", return_value=True), \
+                     patch("commands.send_reply_sdk", side_effect=lambda mid, txt: cli_texts.append(txt)):
+                    for c_cmd in ("/desktop", "/pull"):
+                        h_c, _ = await commands.handle_slash_command(c_cmd, "m", "oc_1", {}, {}, {}, None)
+                        self.assertTrue(h_c)
+                        self.assertIn("桌面端专属指令", cli_texts[-1])
+                for p_cmd in ("/screen", "/clip", "/focus", "/awake", "/macnotify", "/machealth"):
+                    self.assertTrue(await cli_plug.on_command(p_cmd, "", "oc_1", "m", {}))
+                    self.assertIn("桌面端专属指令", cli_texts[-1])
+
+            asyncio.run(_run_cli_blocked())
+
+            cb_resp = desktop_actions.handle_desktop_card_action({"action": "desktop_refresh"}, "oc_1", "om_1")
+            self.assertIsNotNone(cb_resp)
+            cli_help_str = json.dumps(sys_cards.build_help_card(is_admin_user=True), ensure_ascii=False)
+            self.assertNotIn("/desktop", cli_help_str)
+            self.assertNotIn("/screen", cli_help_str)
+
+        # 2. macOS commands with mocked subprocess (desktop flavor)
         mac_plug = MacOSDesktopToolsPlugin(plug_dir, manifest)
         sent_texts = []
         sent_cards = []
@@ -471,7 +496,8 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
         fake_popen.poll.return_value = None
 
         async def _run_mac():
-            with patch("plugins.macos_desktop_tools.plugin.is_admin", return_value=True), \
+            with patch.dict(os.environ, self._desktop_env(), clear=True), \
+                 patch("plugins.macos_desktop_tools.plugin.is_admin", return_value=True), \
                  patch.object(sys, "platform", "darwin"), \
                  patch("subprocess.run", return_value=fake_ok), \
                  patch("subprocess.Popen", return_value=fake_popen), \
@@ -525,6 +551,92 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
             self.assertFalse(mac_plug._check_and_push_disk_alert(now_ts=10060.0))
             # Call after 6h triggers again
             self.assertTrue(mac_plug._check_and_push_disk_alert(now_ts=10000.0 + 7 * 3600))
+
+    def test_project_desktop_sync_auto_unlink_and_project_filter(self) -> None:
+        from card_builder import CardBuilder
+        from utils import desktop_bridge
+
+        ws_root = os.path.join(self.tmp.name, "root_ws")
+        proj_a = os.path.join(ws_root, "proj_a")
+        proj_desk = os.path.join(self.tmp.name, "elsewhere", "mac_desk_app")
+        proj_feishu_new = os.path.join(ws_root, "feishu_created_app")
+        os.makedirs(proj_a, exist_ok=True)
+        os.makedirs(proj_desk, exist_ok=True)
+        os.makedirs(proj_feishu_new, exist_ok=True)
+
+        # Official Antigravity 2.0 schema: ~/.gemini/config/projects/<uuid>.json with projectResources.resources[].folderUri
+        cfg_projects_dir = os.path.join(self.cfg_dir, "projects")
+        os.makedirs(cfg_projects_dir, exist_ok=True)
+        with open(os.path.join(cfg_projects_dir, "pid-desk-1.json"), "w", encoding="utf-8") as f:
+            json.dump({
+                "id": "pid-desk-1",
+                "name": "MacDeskApp",
+                "projectResources": {
+                    "resources": [{"folderUri": f"file://{proj_desk}"}]
+                },
+            }, f)
+
+        # 1. Desktop -> Feishu: `/project` discovers official Antigravity 2.0 project & shows 🖥️ badge
+        with patch.dict(os.environ, self._desktop_env(), clear=True):
+            d_projs = desktop_bridge.list_desktop_projects()
+            self.assertEqual([p["id"] for p in d_projs], ["pid-desk-1"])
+            self.assertEqual(desktop_bridge.resolve_desktop_project_id(proj_desk), "pid-desk-1")
+
+            card_desk = CardBuilder.build_dir_browser_card(proj_a, [], workspace_root=ws_root)
+            s_desk = json.dumps(card_desk, ensure_ascii=False)
+            self.assertIn("MacDeskApp", s_desk)
+            self.assertIn("🖥️ 桌面端打开当前项目", s_desk)
+            self.assertIn("open_project_in_desktop", s_desk)
+
+            # 1b. Feishu -> Desktop: register_project_in_desktop writes official schema & is idempotent
+            reg1 = desktop_bridge.register_project_in_desktop(proj_feishu_new, name="FeishuNewApp")
+            self.assertTrue(reg1["ok"])
+            self.assertTrue(reg1["created"])
+            self.assertTrue(os.path.isfile(reg1["file"]))
+            with open(reg1["file"], "r", encoding="utf-8") as rf:
+                saved_obj = json.load(rf)
+            self.assertEqual(saved_obj["id"], reg1["id"])
+            self.assertEqual(saved_obj["name"], "FeishuNewApp")
+            self.assertEqual(saved_obj["projectResources"]["resources"][0]["folderUri"], f"file://{os.path.abspath(proj_feishu_new)}")
+
+            # Calling again for the same directory is idempotent (no duplicate file)
+            reg2 = desktop_bridge.register_project_in_desktop(proj_feishu_new)
+            self.assertTrue(reg2["ok"])
+            self.assertFalse(reg2["created"])
+            self.assertEqual(reg2["id"], reg1["id"])
+            self.assertEqual(desktop_bridge.resolve_desktop_project_id(proj_feishu_new), reg1["id"])
+
+        # 2. CLI mode: `/project` stays 100% isolated & register_project_in_desktop is skipped
+        with patch.dict(os.environ, {"FEISHU_BOT_FLAVOR": "cli", "ANTIGRAVITY_CONFIG_DIR": self.cfg_dir}, clear=True):
+            reg_cli = desktop_bridge.register_project_in_desktop(proj_a)
+            self.assertTrue(reg_cli.get("skipped"))
+            card_cli = CardBuilder.build_dir_browser_card(proj_a, [], workspace_root=ws_root)
+            s_cli = json.dumps(card_cli, ensure_ascii=False)
+            self.assertNotIn("MacDeskApp", s_cli)
+            self.assertNotIn("open_project_in_desktop", s_cli)
+
+        # 3. Switching project auto-unlinks cross-project desktop_handoff (keeps same-project binding)
+        sess = {"project": proj_a, "desktop_handoff": {"desktop_conv_id": "c-1", "project_dir": proj_a}}
+        self.assertFalse(desktop_bridge.sync_desktop_handoff_on_project_switch(sess, proj_a))
+        self.assertIn("desktop_handoff", sess)
+        self.assertTrue(desktop_bridge.sync_desktop_handoff_on_project_switch(sess, proj_desk))
+        self.assertNotIn("desktop_handoff", sess)
+
+        # 4. `/desktop` panel supports `filter_mode="project"` filtering by `project_id`
+        convs = [
+            {"id": "11111111-aaaa", "title": "桌面项目会话", "run_state": "RUN_STATE_IDLE", "project_id": "pid-desk-1"},
+            {"id": "22222222-bbbb", "title": "其他项目会话", "run_state": "RUN_STATE_IDLE", "project_id": "pid-other"},
+        ]
+        p_card = CardBuilder.build_desktop_panel_card(
+            convs,
+            filter_mode="project",
+            current_project_name="MacDeskApp",
+            current_project_id="pid-desk-1",
+        )
+        p_str = json.dumps(p_card, ensure_ascii=False)
+        self.assertIn("桌面项目会话", p_str)
+        self.assertNotIn("其他项目会话", p_str)
+        self.assertIn("📁 MacDeskApp (1)", p_str)
 
 
 if __name__ == "__main__":

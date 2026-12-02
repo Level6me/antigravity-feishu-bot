@@ -22,6 +22,7 @@ from utils.desktop_bridge import (
     list_desktop_conversations,
     probe_desktop_ls_health,
     pull_from_desktop,
+    resolve_desktop_project_id,
     search_desktop_conversations,
 )
 
@@ -67,7 +68,13 @@ async def _render_desktop_card(
     link = sess_data.get("desktop_handoff") if isinstance(sess_data.get("desktop_handoff"), dict) else {}
     bound_conv_id = str(link.get("desktop_conv_id") or "").strip()
 
+    import os as _os
+    cur_proj = str(sess_data.get("project") or "").strip()
+    has_proj = bool(cur_proj and cur_proj not in ("默认", "Default") and _os.path.isdir(cur_proj))
+    cur_proj_name = _os.path.basename(cur_proj) if has_proj else ""
+
     loop = asyncio.get_running_loop()
+    cur_proj_id = (await loop.run_in_executor(None, lambda: resolve_desktop_project_id(cur_proj))) if has_proj else ""
     convs = await loop.run_in_executor(None, lambda: list_desktop_conversations(limit=40))
     ls_health = await loop.run_in_executor(None, lambda: probe_desktop_ls_health(timeout=0.3))
 
@@ -97,6 +104,8 @@ async def _render_desktop_card(
         ls_health=ls_health,
         auto_pull=bool(sess_data.get("desktop_auto_pull")),
         notify_on=bool(sess_data.get("desktop_notify")),
+        current_project_name=cur_proj_name,
+        current_project_id=cur_proj_id,
         notice=notice,
         notice_level=notice_level,
     )
@@ -149,6 +158,10 @@ def handle_desktop_card_action(
     action = str(action_value.get("action") or "").strip()
     if action not in _DESKTOP_ACTIONS:
         return None
+
+    import config
+    if not config.is_desktop_flavor():
+        return P2CardActionTriggerResponse({"toast": {"type": "info", "content": "ℹ️ 该面板为 Antigravity 桌面端专属功能，CLI 模式未启用"}})
 
     if not (is_admin(chat_id) or has_scope(chat_id, SCOPE_PROJECT)):
         return P2CardActionTriggerResponse({"toast": {"type": "error", "content": "🔒 权限不足：需要桌面端工作区权限"}})
