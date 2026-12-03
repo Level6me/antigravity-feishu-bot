@@ -126,6 +126,67 @@
 | `/passport` | `/hardware` / `/aipass` | 全部用户 | FoloToy / AI Passport 硬件协同控制与音色管理面板 |
 | `/stat` | `/led` / `/light` | 全部用户 | 树莓派综合硬件指标、引脚电平与指示灯/蜂鸣器看板 |
 
+### 🖥️ 5. Antigravity 桌面端协同指令（仅桌面端模式启用）
+> [!TIP]
+> 以下指令仅在 `FEISHU_BOT_FLAVOR=desktop` 模式下启用；CLI 模式下会自动拦截并提示为桌面端专属指令，确保双端严格隔离。
+
+| 指令 | 别名 | 权限级别 | 功能与交互说明 |
+| :--- | :--- | :---: | :--- |
+| `/job` | `/desktop` | 项目权限 | 打开 Antigravity 桌面端会话总控面板（查看会话列表与实时上下文占比、筛选、绑定、拉回、展开详情、Agent 树、全文检索/续聊、`推送当前会话`；支持 `/job start` 一键启动桌面端） |
+| `/launch` | `/startdesktop` | 项目权限 | 桌面端未启动时在飞书一键拉起 Antigravity 桌面端（支持 `/launch project` 打开当前工作区） |
+| `/pull` | `/pull-desktop` | 项目权限 | 将当前绑定桌面端会话的最新摘要与对话进展无缝拉回飞书上下文 |
+| `/screen` / `/clip` / `/focus` / `/awake` / `/macnotify` / `/machealth` | - | 项目权限 | macOS 桌面端专属提效工具：远程截屏、剪贴板双向桥接、窗口置前、防休眠锁、系统通知与宿主健康预警 |
+
+---
+
+## 🖥️ Antigravity 桌面端与飞书机器人会话协同指南
+
+当机器人运行于 **桌面端协同模式**（`FEISHU_BOT_FLAVOR=desktop`）时，飞书与本地 Antigravity 2.0 桌面端应用既保持日常对话干净隔离，又支持一键双向无缝接续任务与项目库同步。
+
+### 1. 会话隔离机制：为什么飞书对话不会自动刷满桌面端侧边栏？
+- **飞书侧会话**：日常对话由后台 `agy`（ACP / stream-json）引擎执行，记录保存在 `~/.gemini/antigravity-cli/`。
+- **桌面端会话**：Antigravity 桌面端左侧栏由桌面端内置 Language Server 管理，数据保存在 `~/.gemini/antigravity/`。
+- **按需打通**：两者默认隔离，避免飞书里的日常闲聊或查询刷满桌面端侧边栏；当需要跨端接力时，通过 `/job` 面板的 **「推送当前会话」** 或 **「拉回」** 即可实现完整上下文交接。
+
+```mermaid
+flowchart LR
+    Feishu["飞书对话会话\n(~/.gemini/antigravity-cli)"]
+    Desktop["Antigravity 桌面端左侧栏\n(~/.gemini/antigravity + Desktop LS)"]
+    ProjectCfg["共享项目库\n(~/.gemini/config/projects/*.json)"]
+
+    Feishu -->|"🖥️ 推送当前会话 (/job handoff)\n携带记忆胶囊 + 偏好 + 近 10 轮完整对话"| Desktop
+    Desktop -->|"🔄 拉回 (/pull) / 自动拉取\n读取 transcript_full.jsonl 近 10 轮注入飞书"| Feishu
+    Feishu <-->|"/project 双向同步 (gitFolder.folderUri)"| ProjectCfg
+    Desktop <-->|"原生读写项目配置"| ProjectCfg
+```
+
+### 2. 双向无缝上下文续接（推送 ↔ 拉回）
+- **飞书 → 桌面端（点击 `/job` 底部「🖥️ 推送当前会话」或发送 `/job handoff [追加任务]`）**：
+  1. 自动打包当前项目的 **长效记忆胶囊（`PROJECT_STATE.md`）**（核心目标、已确认事实、死胡同禁令、关键决策）、**/memory 个人长期偏好**，以及清洗掉系统前缀后的 **最近 10 轮完整对话**（优先读取未截断的 `transcript_full.jsonl`，每轮最多 800 字）。
+  2. 同步将完整交接文档备份到工作区 `.agents/feishu_handoff.md`，并附带飞书原 `transcript_full.jsonl` 路径供桌面端 AI 按需追溯更早历史。
+  3. 通过桌面端 Language Server（`ConversationService`）直接在 Antigravity 桌面端左侧栏新建一条会话并带入上述全部上下文，桌面端 AI 确认后即可无缝接着推进任务。
+- **桌面端 → 飞书（点击 `/job` 会话行「🔄 拉回」或发送 `/pull`）**：
+  1. 优先读取该桌面端会话未截断的 `transcript_full.jsonl`（不存在时回退 `transcript.jsonl`），提取 **最近 10 轮 × 800 字** 完整对话与运行摘要，同时附带桌面端原日志路径。
+  2. 将拉回的上下文写入当前飞书会话的待注入队列，你在飞书发送的**下一条消息**会自动带上桌面端刚完成的全部进展（消费后自动清除，不会重复刷屏）。
+
+### 3. 「🔗 绑定」与「🔄 拉回」的区别及联动开关
+| 操作 | 是否立即搬运对话上下文 | 是否建立默认配对 | 典型使用场景 |
+| :--- | :---: | :---: | :--- |
+| **🔗 绑定** | ❌ 不搬运 | ✅ 设为当前默认联动会话 | 配合「完成推送 / 自动拉取」长期跟踪某条桌面端任务，或在「检索」页签向其发送续聊指令 |
+| **🔄 拉回** | ✅ 立刻注入飞书 AI 下一轮上下文 | ✅ 自动绑定该会话 | 在桌面端做完一阶段工作后，切回手机飞书无缝接着聊 |
+
+- **⚙️ 联动开关**（收纳在 `/job` 卡片底部折叠区，点击展开）：
+  - **完成推送**：开启后，后台轮询监测到已绑定的桌面端会话从运行中转为空闲时，自动向飞书推送完成通知与结果摘要。
+  - **自动拉取**：开启后，桌面端绑定会话产生新进展时自动增量同步到飞书上下文。
+
+### 4. 单会话上下文监控与一键启动桌面端
+- **实时上下文占比**：`/job` 面板每条会话右侧会自动显示本地估算的上下文 Token 用量与窗口占比（🟢 正常 / 🟠 ≥50% / 🔴 ≥80%），点击 **「📄 详情」** 可展开迷你进度条、Token 明细与历史步数。
+- **一键启动 Antigravity 桌面端**：当检测到桌面端未启动时，`/job`、`/status`、`/help`、`/quota`、`/machealth` 卡片均会自动呈现 **「🚀 启动 Antigravity」** 主按钮；也可随时发送 `/launch` 或 `/job start` 在飞书远程拉起桌面端。
+
+### 5. 桌面端 ↔ 飞书项目库双向同步（`/project`）
+- 桌面端模式下，`/project` 直接读取 Antigravity 2.0 官方项目注册目录 `~/.gemini/config/projects/*.json`（兼容嵌套 `gitFolder.folderUri` / `localFolder.folderUri` 等资源结构），桌面端添加的任意路径项目会实时同步到飞书 `/project`。
+- 在飞书 `/project` 新建、克隆或点击「📥 导入本地」添加的项目，也会按官方 `gitFolder.folderUri` 格式幂等写入桌面端项目库，并支持一键点击 **「🖥️ 桌面打开」** 唤起桌面端窗口。
+
 ---
 
 ## 🏗️ 核心系统架构
@@ -309,6 +370,18 @@ TTS_VOICE=zh-CN-XiaoxiaoNeural
 # 6. OTA 升级网络镜像源 (可选)
 # ==========================================
 GITEE_MIRROR_URL=
+
+# ==========================================
+# 7. Antigravity 桌面端协同配置 (可选)
+# ==========================================
+# 运行形态: cli (默认纯 CLI 模式) | desktop (启用桌面端 /job /launch /pull 与项目库双向同步)
+FEISHU_BOT_FLAVOR=cli
+# Antigravity 桌面端数据目录 (默认: ~/.gemini/antigravity)
+ANTIGRAVITY_DESKTOP_HOME=
+# Antigravity 共享配置目录 (默认: ~/.gemini/config，存放 projects/*.json)
+ANTIGRAVITY_CONFIG_DIR=
+# 桌面端应用路径覆盖 (默认自动探测 macOS /Applications/Antigravity.app 或 Linux antigravity)
+ANTIGRAVITY_DESKTOP_APP=
 ```
 
 ---
