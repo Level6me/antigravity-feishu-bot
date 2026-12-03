@@ -307,9 +307,9 @@ def build_desktop_panel_card(
 
         if not page_items:
             if f_norm == "project" and not current_project_id:
-                empty_msg = f"当前项目 `{current_project_name}` 暂无桌面会话，可点击下方「🖥️ 接力新会话」发起。"
+                empty_msg = f"当前项目 `{current_project_name}` 暂无桌面会话，可点击下方「🖥️ 推送当前会话」同步到桌面端。"
             elif total_cnt == 0:
-                empty_msg = "暂无桌面端会话记录，可点击下方「🖥️ 接力新会话」发起。"
+                empty_msg = "暂无桌面端会话记录，可点击下方「🖥️ 推送当前会话」同步到桌面端。"
             else:
                 empty_msg = "当前条件下暂无匹配的桌面端会话。"
             elements.append({"tag": "markdown", "content": f"ℹ️ *{empty_msg}*"})
@@ -507,7 +507,7 @@ def build_desktop_panel_card(
     cta_cols: List[Dict[str, Any]] = [
         _col(
             _btn(
-                "🖥️ 接力新会话",
+                "🖥️ 推送当前会话",
                 {"action": "desktop_handoff_new", "tab": tab, "filter": filter_mode, "page": page},
                 btn_type="primary" if (ls_online or app_running) else "default",
                 size="medium",
