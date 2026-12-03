@@ -1169,6 +1169,21 @@ def get_desktop_transcript_path(conv_id: str) -> str:
     )
 
 
+def get_desktop_best_transcript_path(conv_id: str) -> str:
+    """Prefer untruncated `transcript_full.jsonl` for a Desktop conversation, falling back to `transcript.jsonl`."""
+    base_dir = os.path.join(
+        config.get_antigravity_desktop_home(),
+        "brain",
+        conv_id,
+        ".system_generated",
+        "logs",
+    )
+    full_tp = os.path.join(base_dir, "transcript_full.jsonl")
+    if os.path.isfile(full_tp):
+        return full_tp
+    return os.path.join(base_dir, "transcript.jsonl")
+
+
 def _post_conversation_service(
     addr: str,
     csrf: str,
@@ -1534,7 +1549,7 @@ def pull_from_desktop(
     session_data: Dict[str, Any],
     *,
     only_if_newer: bool = False,
-    max_turns: int = 6,
+    max_turns: int = 10,
 ) -> Dict[str, Any]:
     """Pull latest Desktop conversation progress back into Feishu's `_relay_handoff_context`."""
     link = session_data.get("desktop_handoff") if isinstance(session_data.get("desktop_handoff"), dict) else {}
@@ -1547,7 +1562,7 @@ def pull_from_desktop(
     if not desktop_conv_id:
         return {"ok": False, "has_updates": False, "reason": "未找到关联的 Antigravity 桌面端会话"}
 
-    tp = get_desktop_transcript_path(desktop_conv_id)
+    tp = get_desktop_best_transcript_path(desktop_conv_id)
     tp_exists = os.path.isfile(tp)
     tp_mtime = os.path.getmtime(tp) if tp_exists else 0.0
     tp_size = os.path.getsize(tp) if tp_exists else 0
@@ -1568,6 +1583,7 @@ def pull_from_desktop(
         max_turns=max_turns,
         since_offset=prev_offset if only_if_newer else 0,
         return_meta=True,
+        max_chars_per_turn=1000,
     )
     turns = meta["turns"]
     new_offset = int(meta.get("new_offset") or tp_size)
@@ -1584,20 +1600,28 @@ def pull_from_desktop(
         }
 
     block_lines = [
-        "[Antigravity Desktop -> Feishu 接力同步]",
+        "[Antigravity Desktop -> Feishu 无缝拉回上下文]",
         f"- 桌面端会话 ID: `{desktop_conv_id}`",
     ]
+    if tp_exists:
+        block_lines.append(f"- 桌面端完整历史日志（需要追溯更早细节时可直接读取）: `{tp}`")
     if cs_run_state:
         block_lines.append(f"- 桌面端运行状态: `{cs_run_state}`")
     if cs_summary:
-        block_lines.append(f"- 桌面端摘要: {cs_summary[:400]}")
+        block_lines.append(f"- 桌面端摘要: {cs_summary[:600]}")
     if turns:
-        block_lines.append("- 桌面端最新对话轨迹:")
-        for t in turns:
+        block_lines.append(f"- 桌面端近期对话记录（最近 {len(turns)} 条）:")
+        for idx, t in enumerate(turns, 1):
             tag = "用户" if t["role"] == "user" else "桌面端AI"
-            block_lines.append(f"  - [{tag}] {t['text'][:360]}")
+            body = str(t.get("text") or "").strip()
+            if len(body) > 800:
+                body = body[:800] + "…（已截断）"
+            block_lines.append(f"  {idx}. [{tag}] {body}")
+    block_lines.append("请直接承接以上桌面端对话上下文与任务进展继续回复或执行，无需重复已完成的探查。")
 
     handoff_context = "\n".join(block_lines)
+    if len(handoff_context) > 10000:
+        handoff_context = handoff_context[:9800] + (f"\n...（完整记录见 `{tp}`）" if tp_exists else "\n...（已截断）")
     session_data["_relay_handoff_context"] = handoff_context
 
     max_turn_ts = max((_normalize_epoch_seconds(t.get("ts") or 0.0) for t in turns), default=0.0)

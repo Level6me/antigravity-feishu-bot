@@ -1018,6 +1018,29 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
         self.assertIn("k50_ble_pke.c", prompt)
         self.assertIn("transcript_full.jsonl", prompt)
 
+        # Verify seamless pull_from_desktop prefers transcript_full.jsonl, pulls up to 800 chars, and includes log path
+        desk_cid = "desk-pull-seamless-8888"
+        desk_log_dir = os.path.join(self.desktop_home, "brain", desk_cid, ".system_generated", "logs")
+        os.makedirs(desk_log_dir, exist_ok=True)
+        long_reply = "桌面端完整排查结论：" + ("关键细节ABC" * 80) + "【结尾标记Z】"
+        with open(os.path.join(desk_log_dir, "transcript.jsonl"), "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "FINAL_RESPONSE", "content": "压缩截断版"}, ensure_ascii=False) + "\n")
+        with open(os.path.join(desk_log_dir, "transcript_full.jsonl"), "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "USER_INPUT", "content": "帮我检查桌面端编译产物"}, ensure_ascii=False) + "\n")
+            f.write(json.dumps({"type": "FINAL_RESPONSE", "content": long_reply}, ensure_ascii=False) + "\n")
+
+        pull_sess = {"desktop_handoff": {"desktop_conv_id": desk_cid}}
+        with patch.dict(os.environ, self._desktop_env(), clear=True), \
+             patch.object(desktop_bridge, "_call_conversation_service", return_value={}):
+            res_pull = desktop_bridge.pull_from_desktop("oc_test_chat", pull_sess, only_if_newer=False)
+        self.assertTrue(res_pull["ok"])
+        relay_ctx = pull_sess.get("_relay_handoff_context", "")
+        self.assertIn("无缝拉回上下文", relay_ctx)
+        self.assertIn("transcript_full.jsonl", relay_ctx)
+        self.assertIn("帮我检查桌面端编译产物", relay_ctx)
+        self.assertIn("【结尾标记Z】", relay_ctx)
+        self.assertNotIn("压缩截断版", relay_ctx)
+
 
 if __name__ == "__main__":
     unittest.main()
