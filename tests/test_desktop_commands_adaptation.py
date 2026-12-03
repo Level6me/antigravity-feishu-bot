@@ -983,6 +983,41 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
             self.assertEqual(len(sent_cards), 1)
             self.assertIn("Transcript 会话", json.dumps(sent_cards[0], ensure_ascii=False))
 
+    def test_seamless_handoff_prompt_includes_capsule_preferences_and_clean_turns(self) -> None:
+        from utils import desktop_bridge
+
+        cli_cid = "conv-handoff-seamless-9999"
+        log_dir = os.path.join(self.cli_home, "brain", cli_cid, ".system_generated", "logs")
+        os.makedirs(log_dir, exist_ok=True)
+        with open(os.path.join(log_dir, "transcript_full.jsonl"), "w", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "type": "USER_INPUT",
+                "content": "[S1 scope=modify]\n[User's Message:]\n排查蓝牙重连超时并修复固件",
+            }, ensure_ascii=False) + "\n")
+            f.write(json.dumps({
+                "type": "FINAL_RESPONSE",
+                "content": "已定位蓝牙广播间隔异常，已完成 k50_ble_pke.c 修改并通过编译。",
+            }, ensure_ascii=False) + "\n")
+
+        sdata = {
+            "project": self.proj_dir,
+            "conversation": cli_cid,
+            "model": "gemini-4-neon-high",
+            "memories": ["不要自作主张", "所有编译工作在 macmini 上完成"],
+        }
+        fake_capsule = "# 项目长效记忆胶囊\n## 当前核心目标\n- 修复蓝牙重连超时\n## 已确认事实\n- 固件已编译"
+        with patch.object(desktop_bridge.config, "get_antigravity_home", return_value=self.cli_home), \
+             patch("agent_memory.store.read_project_capsule", return_value=fake_capsule):
+            prompt = desktop_bridge.build_feishu_handoff_prompt("oc_test_chat", sdata)
+
+        self.assertIn("无缝续接上下文", prompt)
+        self.assertIn("不要自作主张", prompt)
+        self.assertIn("修复蓝牙重连超时", prompt)
+        self.assertIn("排查蓝牙重连超时并修复固件", prompt)
+        self.assertNotIn("[S1 scope=modify]", prompt)
+        self.assertIn("k50_ble_pke.c", prompt)
+        self.assertIn("transcript_full.jsonl", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

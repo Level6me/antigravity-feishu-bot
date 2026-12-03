@@ -1087,6 +1087,7 @@ def _read_recent_transcript_turns(
     max_turns: int = 6,
     since_offset: int = 0,
     return_meta: bool = False,
+    max_chars_per_turn: int = 600,
 ) -> Any:
     """Extract compact (role, text, ts) turns from a transcript.jsonl file.
 
@@ -1132,7 +1133,12 @@ def _read_recent_transcript_turns(
         except Exception:
             continue
         ev_type = str(obj.get("type") or "").upper()
-        if ev_type not in ("USER_INPUT", "PLANNER_RESPONSE", "FINAL_RESPONSE"):
+        raw_role = str(obj.get("role") or "").lower()
+        if ev_type in ("USER_INPUT", "PLANNER_RESPONSE", "FINAL_RESPONSE"):
+            role = "user" if ev_type == "USER_INPUT" else "assistant"
+        elif raw_role in ("user", "assistant", "model"):
+            role = "user" if raw_role == "user" else "assistant"
+        else:
             continue
         content = str(obj.get("content") or obj.get("text") or "").strip()
         if not content:
@@ -1143,9 +1149,8 @@ def _read_recent_transcript_turns(
                 continue
             if ts_val <= 0 and not using_offset:
                 continue
-        role = "user" if ev_type == "USER_INPUT" else "assistant"
         clean = re.sub(r"\s+", " ", content).strip()
-        turns.append({"role": role, "text": clean[:600], "ts": ts_val})
+        turns.append({"role": role, "text": clean[:max(100, int(max_chars_per_turn))], "ts": ts_val})
 
     selected = turns[-max_turns:]
     if return_meta:
@@ -1249,40 +1254,119 @@ def _call_conversation_service(method: str, payload: Dict[str, Any], *, timeout:
     return None
 
 
+def _clean_handoff_turn_text(role: str, text: str) -> str:
+    """Strip internal Feishu bot system wrappers from user turns so Desktop AI sees clean dialogue."""
+    s = (text or "").strip()
+    if not s:
+        return ""
+    if role == "user":
+        for marker in ("[User's Message:]", "[User's Message]"):
+            if marker in s:
+                s = s.split(marker, 1)[1].strip()
+                break
+        if s.startswith("[S1 ") or s.startswith("[System Active Project Context]"):
+            lines = [ln for ln in s.splitlines() if not ln.strip().startswith(("[S1 ", "[Feishu File Rule:", "[TASK_PLAN Rule:", "[Memory Guard:", "[Recalled Episodic Memory", "[User's Relevant Notes", "  - ⛔", "  - [20", "- github令牌"))]
+            cleaned = "\n".join(lines).strip()
+            if cleaned:
+                s = cleaned
+    return s
+
+
 def build_feishu_handoff_prompt(
     chat_id: str,
     session_data: Dict[str, Any],
     extra_instruction: str = "",
 ) -> str:
-    """Build a concise, self-contained handoff prompt for Antigravity Desktop."""
+    """Build a rich, seamless handoff prompt for Antigravity Desktop with memory capsule, preferences, and recent turns."""
     proj = str(session_data.get("project") or "默认").strip()
     valid_proj = proj if (proj not in ("默认", "Default", "") and os.path.isdir(proj)) else config.BASE_DIR
     cli_conv_id = str(session_data.get("conversation") or "").strip()
     model_name = str(session_data.get("model") or config.DEFAULT_MODEL)
 
+    # Resolve best transcript path (prefer transcript_full.jsonl for untruncated replies)
+    cli_transcript = ""
+    if cli_conv_id:
+        search_homes: List[str] = []
+        for h in (config.get_antigravity_home(), config.get_antigravity_desktop_home()):
+            if h and h not in search_homes:
+                search_homes.append(h)
+        for home in search_homes:
+            for fname in ("transcript_full.jsonl", "transcript.jsonl"):
+                cand = os.path.join(home, "brain", cli_conv_id, ".system_generated", "logs", fname)
+                if os.path.isfile(cand):
+                    cli_transcript = cand
+                    break
+            if cli_transcript:
+                break
+        if not cli_transcript:
+            compact_tp = config.get_transcript_path(cli_conv_id)
+            if compact_tp and os.path.isfile(compact_tp):
+                cli_transcript = compact_tp
+
     lines = [
-        "[Feishu -> Antigravity Desktop 接力上下文]",
+        "[Feishu -> Antigravity Desktop 无缝续接上下文]",
         f"- 来源飞书会话: `{chat_id}`",
         f"- 目标工作区目录: `{valid_proj}`",
         f"- 飞书侧模型: `{model_name}`",
     ]
     if cli_conv_id:
-        lines.append(f"- 飞书侧 ACP 会话 ID: `{cli_conv_id}`")
+        lines.append(f"- 飞书侧原会话 ID: `{cli_conv_id}`")
+    if cli_transcript:
+        lines.append(f"- 飞书完整历史日志（需要追溯更早细节时可直接读取）: `{cli_transcript}`")
 
-    last_q = str(session_data.get("last_user_query") or "").strip()
-    last_a = str(session_data.get("last_ai_summary") or "").strip()
-    if last_q:
-        lines.append(f"- 最近用户指令: {last_q[:300]}")
-    if last_a:
-        lines.append(f"- 最近 AI 结论: {last_a[:600]}")
+    # 1. User long-term preferences (/memory)
+    memories = session_data.get("memories")
+    if isinstance(memories, list) and memories:
+        safe_mems = [str(m).strip() for m in memories if str(m).strip()][:12]
+        if safe_mems:
+            lines.append("")
+            lines.append("【用户长期偏好】")
+            for m in safe_mems:
+                lines.append(f"- {m[:160]}")
 
-    if cli_conv_id:
-        cli_turns = _read_recent_transcript_turns(config.get_transcript_path(cli_conv_id), max_turns=4)
-        if cli_turns:
-            lines.append("- 最近交互轨迹:")
-            for t in cli_turns:
-                tag = "用户" if t["role"] == "user" else "助手"
-                lines.append(f"  - [{tag}] {t['text'][:240]}")
+    # 2. Project long-horizon memory capsule (PROJECT_STATE.md: goal, facts, dead ends, decisions, recent tasks)
+    capsule_md = ""
+    try:
+        from agent_memory.store import read_project_capsule
+        capsule_md = (read_project_capsule(valid_proj) or "").strip()
+    except Exception as exc:
+        log.debug(f"[DesktopBridge] Failed reading project memory capsule for handoff: {exc}")
+    if capsule_md:
+        lines.append("")
+        lines.append("【项目长效记忆与任务进展】")
+        if len(capsule_md) > 3500:
+            lines.append(capsule_md[:3500] + "\n...（完整胶囊见工作区记忆库）")
+        else:
+            lines.append(capsule_md)
+
+    # 3. Recent full dialogue turns (up to 10 turns, 800 chars each)
+    cli_turns = (
+        _read_recent_transcript_turns(cli_transcript, max_turns=10, max_chars_per_turn=1200)
+        if cli_transcript
+        else []
+    )
+    if cli_turns:
+        lines.append("")
+        lines.append(f"【飞书近期完整对话记录（最近 {len(cli_turns)} 条）】")
+        for idx, t in enumerate(cli_turns, 1):
+            role = str(t.get("role") or "assistant")
+            tag = "用户" if role == "user" else "助手"
+            body = _clean_handoff_turn_text(role, str(t.get("text") or ""))
+            if not body:
+                continue
+            if len(body) > 800:
+                body = body[:800] + "…（已截断）"
+            lines.append(f"{idx}. [{tag}] {body}")
+    else:
+        last_q = str(session_data.get("last_user_query") or "").strip()
+        last_a = str(session_data.get("last_ai_summary") or "").strip()
+        if last_q or last_a:
+            lines.append("")
+            lines.append("【飞书最近一轮对话】")
+            if last_q:
+                lines.append(f"- [用户] {last_q[:600]}")
+            if last_a:
+                lines.append(f"- [助手] {last_a[:1200]}")
 
     py_bin = sys.executable or "python3"
     send_script = os.path.join(config.BASE_DIR, "send_to_feishu.py")
@@ -1295,8 +1379,16 @@ def build_feishu_handoff_prompt(
     if extra_instruction.strip():
         lines.extend(["", f"【本次用户追加任务】\n{extra_instruction.strip()}"])
     else:
-        lines.extend(["", "请确认以上上下文并在目标工作区中等待或继续推进当前任务。"])
-    return "\n".join(lines)
+        lines.extend([
+            "",
+            "请完整承接上述飞书对话历史、项目记忆与当前任务进度（不要重复已完成的探查），先用 2~3 句话确认你已了解上下文与当前状态，然后等待用户指示或继续推进。",
+        ])
+
+    full_prompt = "\n".join(lines)
+    if len(full_prompt) > 12000:
+        handoff_hint = os.path.join(valid_proj, ".agents", "feishu_handoff.md")
+        full_prompt = full_prompt[:11600] + f"\n\n...（完整未截断上下文已保存在 `{handoff_hint}`，可按需读取）"
+    return full_prompt
 
 
 def _write_handoff_markdown(project_dir: str, prompt_text: str) -> str:
