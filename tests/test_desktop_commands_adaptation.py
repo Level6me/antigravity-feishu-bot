@@ -567,10 +567,12 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
         proj_feishu_new = os.path.join(ws_root, "feishu_created_app")
         os.makedirs(proj_a, exist_ok=True)
         os.makedirs(noise_dir, exist_ok=True)
+        proj_other_dir = os.path.join(self.tmp.name, "custom_nested", "poster")
         os.makedirs(proj_desk, exist_ok=True)
         os.makedirs(proj_feishu_new, exist_ok=True)
+        os.makedirs(proj_other_dir, exist_ok=True)
 
-        # Official Antigravity 2.0 schema: ~/.gemini/config/projects/<uuid>.json with projectResources.resources[].folderUri
+        # Official Antigravity 2.0 schema: both flat folderUri and nested gitFolder.folderUri (real macOS format)
         cfg_projects_dir = os.path.join(self.cfg_dir, "projects")
         os.makedirs(cfg_projects_dir, exist_ok=True)
         with open(os.path.join(cfg_projects_dir, "pid-desk-1.json"), "w", encoding="utf-8") as f:
@@ -581,16 +583,36 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
                     "resources": [{"folderUri": f"file://{proj_desk}"}]
                 },
             }, f)
+        with open(os.path.join(cfg_projects_dir, "pid-desk-2.json"), "w", encoding="utf-8") as f:
+            json.dump({
+                "id": "pid-desk-2",
+                "name": "poster",
+                "projectResources": {
+                    "resources": [
+                        {
+                            "gitFolder": {
+                                "folderUri": f"file://{proj_other_dir}",
+                                "defaultBranch": "main",
+                            }
+                        }
+                    ]
+                },
+                "permissionGrants": {"v2Migrated": True},
+                "isWorkspaceOnly": False,
+            }, f)
 
-        # 1. Desktop -> Feishu: `/project` uses desktop project registry directly (no ws_root noise dirs)
+        # 1. Desktop -> Feishu: `/project` uses desktop project registry directly (including custom nested gitFolder paths)
         with patch.dict(os.environ, self._desktop_env(), clear=True):
             d_projs = desktop_bridge.list_desktop_projects()
-            self.assertEqual([p["id"] for p in d_projs], ["pid-desk-1"])
+            self.assertEqual([p["id"] for p in d_projs], ["pid-desk-1", "pid-desk-2"])
             self.assertEqual(desktop_bridge.resolve_desktop_project_id(proj_desk), "pid-desk-1")
+            self.assertEqual(desktop_bridge.resolve_desktop_project_id(proj_other_dir), "pid-desk-2")
 
             card_desk = CardBuilder.build_dir_browser_card(proj_desk, [], workspace_root=ws_root)
             s_desk = json.dumps(card_desk, ensure_ascii=False)
             self.assertIn("MacDeskApp", s_desk)
+            self.assertIn("poster", s_desk)
+            self.assertIn(proj_other_dir, s_desk)
             self.assertNotIn("Downloads_noise", s_desk)
             self.assertNotIn("与桌面端双向同步", s_desk)
             self.assertNotIn("跟随桌面端", s_desk)
@@ -604,7 +626,7 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
             self.assertNotIn("⚙️ 项目根目录", s_desk)
             self.assertNotIn("💬 桌面会话", s_desk)
 
-            # 1b. Feishu -> Desktop: register_project_in_desktop writes official schema & is idempotent
+            # 1b. Feishu -> Desktop: register_project_in_desktop writes official gitFolder schema & is idempotent
             reg1 = desktop_bridge.register_project_in_desktop(proj_feishu_new, name="FeishuNewApp")
             self.assertTrue(reg1["ok"])
             self.assertTrue(reg1["created"])
@@ -613,7 +635,10 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
                 saved_obj = json.load(rf)
             self.assertEqual(saved_obj["id"], reg1["id"])
             self.assertEqual(saved_obj["name"], "FeishuNewApp")
-            self.assertEqual(saved_obj["projectResources"]["resources"][0]["folderUri"], f"file://{os.path.abspath(proj_feishu_new)}")
+            self.assertEqual(
+                saved_obj["projectResources"]["resources"][0]["gitFolder"]["folderUri"],
+                f"file://{os.path.abspath(proj_feishu_new)}",
+            )
 
             # Calling again for the same directory is idempotent (no duplicate file)
             reg2 = desktop_bridge.register_project_in_desktop(proj_feishu_new)

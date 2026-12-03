@@ -395,31 +395,68 @@ def _decode_file_uri(raw_uri: str) -> str:
     return uri
 
 
+_RESOURCE_URI_KEYS = (
+    "folderUri",
+    "folder_uri",
+    "uri",
+    "path",
+    "workspacePath",
+    "workspace_path",
+    "directoryUri",
+    "directory_uri",
+    "directoryPath",
+    "directory_path",
+    "workspaceFolderAbsoluteUri",
+    "workspace_folder_absolute_uri",
+    "rootPath",
+    "root_path",
+)
+
+
+def _collect_uris_from_resource_dict(obj: Any, out: List[str], depth: int = 0) -> None:
+    """Recursively extract folder URI/path strings from a ProjectResource entry (supports protobuf `oneof` wrappers like `gitFolder.folderUri`)."""
+    if not isinstance(obj, dict) or depth > 3:
+        return
+    matched_here = False
+    for rk in _RESOURCE_URI_KEYS:
+        val = obj.get(rk)
+        if isinstance(val, str) and val.strip():
+            out.append(val.strip())
+            matched_here = True
+            break
+    if matched_here:
+        return
+    for v in obj.values():
+        if isinstance(v, dict):
+            _collect_uris_from_resource_dict(v, out, depth + 1)
+        elif isinstance(v, list):
+            for sub in v:
+                if isinstance(sub, dict):
+                    _collect_uris_from_resource_dict(sub, out, depth + 1)
+
+
 def _extract_project_paths_from_entry(item: Any) -> List[str]:
-    """Extract normalized folder paths from Antigravity 2.0 `projectResources.resources[].folderUri` or legacy keys."""
+    """Extract normalized folder paths from Antigravity 2.0 `projectResources.resources[]` (including nested `gitFolder.folderUri`) or legacy keys."""
     if not isinstance(item, dict):
         return []
     raw_uris: List[str] = []
 
     # 1. Official Antigravity 2.0 schema: ~/.gemini/config/projects/<uuid>.json
+    #    e.g. projectResources.resources[].gitFolder.folderUri / localFolder.folderUri / folderUri
     pr = item.get("projectResources")
+    if not isinstance(pr, dict):
+        pr = item.get("project_resources")
     if isinstance(pr, dict):
         resources = pr.get("resources")
         if isinstance(resources, list):
             for res in resources:
-                if not isinstance(res, dict):
-                    continue
-                for rk in ("folderUri", "uri", "path", "workspacePath"):
-                    val = str(res.get(rk) or "").strip()
-                    if val:
-                        raw_uris.append(val)
-                        break
+                _collect_uris_from_resource_dict(res, raw_uris)
 
     # 2. Legacy / flat schema keys
-    for fk in ("folderUri", "path", "workspacePath", "uri", "rootPath"):
-        val = str(item.get(fk) or "").strip()
-        if val:
-            raw_uris.append(val)
+    for fk in _RESOURCE_URI_KEYS:
+        val = item.get(fk)
+        if isinstance(val, str) and val.strip():
+            raw_uris.append(val.strip())
 
     paths: List[str] = []
     for raw in raw_uris:
@@ -890,9 +927,14 @@ def register_project_in_desktop(project_path: str, name: str = "") -> Dict[str, 
         "projectResources": {
             "resources": [
                 {
-                    "folderUri": folder_uri,
+                    "gitFolder": {
+                        "folderUri": folder_uri,
+                    }
                 }
             ]
+        },
+        "permissionGrants": {
+            "v2Migrated": True,
         },
     }
 
