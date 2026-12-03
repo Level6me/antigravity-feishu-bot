@@ -1041,6 +1041,52 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
         self.assertIn("【结尾标记Z】", relay_ctx)
         self.assertNotIn("压缩截断版", relay_ctx)
 
+        # Verify card button `desktop_pull` sends a standalone summary message to chat_id
+        from handlers import desktop_actions
+        sent_summary_msgs = []
+
+        async def _fake_send_text(cid, txt):
+            sent_summary_msgs.append((cid, txt))
+
+        async def _run_card_pull():
+            with patch.dict(os.environ, self._desktop_env(), clear=True), \
+                 patch.object(desktop_actions, "get_session_async", return_value={"desktop_handoff": {"desktop_conv_id": desk_cid}}), \
+                 patch.object(desktop_actions, "save_session_async", return_value=None), \
+                 patch.object(desktop_actions, "list_desktop_conversations", return_value=[]), \
+                 patch.object(desktop_actions, "probe_desktop_ls_health", return_value={"online": True, "app_running": True}), \
+                 patch.object(desktop_bridge, "_call_conversation_service", return_value={}), \
+                 patch("lark_client.send_text_to_chat_async", side_effect=_fake_send_text), \
+                 patch.object(desktop_actions, "is_admin", return_value=True):
+                # Invoke the inner coroutine via run_coroutine_threadsafe patch or direct loop
+                def _sync_submit(coro, _loop):
+                    fut = asyncio.get_running_loop().create_future()
+                    fut.set_result(None)
+                    asyncio.ensure_future(coro)
+                    return fut
+
+                orig_submit = desktop_actions._respond_sync_or_patch
+                captured_coro = []
+
+                def _capture(fn, mid, msg, lvl="success"):
+                    captured_coro.append(fn(False))
+                    return None
+
+                with patch.object(desktop_actions, "_respond_sync_or_patch", side_effect=_capture):
+                    desktop_actions.handle_desktop_card_action(
+                        {"action": "desktop_pull", "conv_id": desk_cid},
+                        "oc_test_chat",
+                        "om_card_1",
+                    )
+                if captured_coro:
+                    await captured_coro[0]
+
+        asyncio.run(_run_card_pull())
+        self.assertEqual(len(sent_summary_msgs), 1)
+        self.assertEqual(sent_summary_msgs[0][0], "oc_test_chat")
+        self.assertIn("已拉回桌面端会话进展", sent_summary_msgs[0][1])
+        self.assertIn("帮我检查桌面端编译产物", sent_summary_msgs[0][1])
+        self.assertIn("已注入下一轮上下文", sent_summary_msgs[0][1])
+
 
 if __name__ == "__main__":
     unittest.main()

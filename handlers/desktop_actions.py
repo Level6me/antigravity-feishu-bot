@@ -236,8 +236,35 @@ def handle_desktop_card_action(
             res = await loop.run_in_executor(None, lambda: pull_from_desktop(chat_id, sdata, only_if_newer=False))
             await save_session_async(chat_id, sdata)
             if res.get("ok"):
-                preview = str(res.get("summary_preview") or "")[:120]
-                notice = f"已拉回桌面端进展（{res.get('turns_count', 0)} 条，已注入下一轮上下文）：{preview}"
+                d_cid = str(res.get("desktop_conv_id") or target_cid or "").strip()
+                short_cid = d_cid[:8] if d_cid else "unknown"
+                turns_cnt = int(res.get("turns_count") or 0)
+                run_state = str(res.get("run_state") or "").strip()
+                state_txt = "🟢 运行中" if run_state == "RUN_STATE_RUNNING" else ("⚪ 空闲" if run_state == "RUN_STATE_IDLE" else "")
+                title_txt = str(res.get("title") or "").strip()
+                last_q = str(res.get("last_user_prompt") or "").strip()
+                preview_full = str(res.get("summary_preview") or "").strip() or "已同步最新桌面端上下文"
+
+                head_label = f"{title_txt} (`{short_cid}`)" if title_txt else f"`{short_cid}`"
+                if state_txt:
+                    head_label += f" · {state_txt}"
+                msg_lines = [
+                    "🔄 已拉回桌面端会话进展",
+                    f"• 会话：{head_label}",
+                    f"• 同步记录：{turns_cnt} 条",
+                ]
+                if last_q:
+                    msg_lines.append(f"• 最近话题：{last_q[:160]}")
+                msg_lines.append(f"• 最新进展摘要：\n{preview_full[:600]}")
+                msg_lines.append("\n✅ 已注入下一轮上下文，现在可直接继续发送指令。")
+                summary_msg = "\n".join(msg_lines)
+                try:
+                    from lark_client import send_text_to_chat_async
+                    await send_text_to_chat_async(chat_id, summary_msg)
+                except Exception as exc:
+                    log.warning(f"[DesktopActions] Failed sending pull summary message to {chat_id}: {exc}")
+
+                notice = f"已拉回桌面端进展（{turns_cnt} 条），摘要消息已发送到当前会话。"
                 lvl = "success"
             else:
                 notice = res.get("reason") or "桌面端暂无新进展"

@@ -1636,19 +1636,27 @@ def pull_from_desktop(
         session_data["desktop_handoff"]["last_pulled_summary"] = cs_summary
 
     preview = ""
+    last_user_q = ""
     for t in reversed(turns):
-        if t["role"] == "assistant":
-            preview = t["text"][:300]
+        if not preview and t["role"] == "assistant":
+            preview = t["text"][:600]
+        if not last_user_q and t["role"] == "user":
+            last_user_q = t["text"][:200]
+        if preview and last_user_q:
             break
     if not preview:
-        preview = cs_summary[:300] or (turns[-1]["text"][:300] if turns else "")
+        preview = cs_summary[:600] or (turns[-1]["text"][:600] if turns else "")
+
+    conv_title = str(cs_state.get("title") or "").strip()
 
     return {
         "ok": True,
         "has_updates": True,
         "desktop_conv_id": desktop_conv_id,
+        "title": conv_title,
         "run_state": cs_run_state,
         "turns_count": len(turns),
+        "last_user_prompt": last_user_q,
         "summary_preview": preview,
         "handoff_context": handoff_context,
     }
