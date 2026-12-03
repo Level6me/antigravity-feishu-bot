@@ -231,7 +231,7 @@ _HELP_STATIC_COMMANDS = {
     "/schedule", "/quota", "/status", "/steer", "/plugin", "/plugins",
     "/pluginreload", "/mcp", "/agyplugin", "/skills", "/skill", "/stop", "/s1", "/sys1", "/system1",
     "/ping", "/update", "/help", "/user", "/auth", "/transport", "/perm", "/perms",
-    "/desktop", "/launch", "/startdesktop", "/pull", "/pull-desktop",
+    "/job", "/desktop", "/launch", "/startdesktop", "/pull", "/pull-desktop",
     "/screen", "/clip", "/focus", "/awake", "/macnotify", "/machealth",
 }
 
@@ -329,7 +329,7 @@ def build_help_card(is_admin_user: bool = False, plugins=None, active_tab: str =
 
     if tab in ("all", "eco"):
         desktop_eco_lines = (
-            "• `/desktop [start|handoff|list|search|bind|send|tree|cron|status|任务]` : 打开 Antigravity 桌面端交互总控面板（`start` 一键启动桌面端）\n"
+            "• `/job [start|handoff|list|search|bind|send|tree|cron|status|任务]` : 打开 Antigravity 桌面端会话与上下文总控面板（`start` 一键启动桌面端）\n"
             "• `/launch` : 未启动时一键启动桌面端 Antigravity\n"
             "• `/pull`（或 `/pull-desktop`）: 从关联的桌面端会话拉回最新对话与进展到飞书\n"
             if desktop_mode

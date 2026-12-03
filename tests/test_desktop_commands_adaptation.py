@@ -288,7 +288,7 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
 
             help_card = sys_cards.build_help_card(is_admin_user=True)
             help_str = json.dumps(help_card, ensure_ascii=False)
-            self.assertIn("/desktop", help_str)
+            self.assertIn("/job", help_str)
             self.assertNotIn("已适配桌面端", help_str)
             self.assertIn("/screen", help_str)
 
@@ -471,7 +471,7 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
             async def _run_cli_blocked():
                 with patch("commands.is_admin", return_value=True), \
                      patch("commands.send_reply_sdk", side_effect=lambda mid, txt: cli_texts.append(txt)):
-                    for c_cmd in ("/desktop", "/pull"):
+                    for c_cmd in ("/job", "/desktop", "/pull"):
                         h_c, _ = await commands.handle_slash_command(c_cmd, "m", "oc_1", {}, {}, {}, None)
                         self.assertTrue(h_c)
                         self.assertIn("桌面端专属指令", cli_texts[-1])
@@ -484,6 +484,7 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
             cb_resp = desktop_actions.handle_desktop_card_action({"action": "desktop_refresh"}, "oc_1", "om_1")
             self.assertIsNotNone(cb_resp)
             cli_help_str = json.dumps(sys_cards.build_help_card(is_admin_user=True), ensure_ascii=False)
+            self.assertNotIn("/job", cli_help_str)
             self.assertNotIn("/desktop", cli_help_str)
             self.assertNotIn("/screen", cli_help_str)
 
@@ -921,6 +922,66 @@ class TestDesktopCommandsAdaptation(unittest.TestCase):
         asyncio.run(_run_cmds())
         self.assertEqual(len(replies), 2)
         self.assertTrue(all("已启动 Antigravity 桌面端" in r for r in replies))
+
+    def test_job_command_alias_and_per_conversation_context_usage(self) -> None:
+        from cards.desktop import build_desktop_panel_card
+        from utils import desktop_bridge
+        import commands
+
+        cid_tr = "conv-ctx-transcript-1111"
+        cid_pb = "conv-ctx-pb-2222"
+        tr_dir = os.path.join(self.desktop_home, "brain", cid_tr, ".system_generated", "logs")
+        pb_dir = os.path.join(self.desktop_home, "conversations")
+        os.makedirs(tr_dir, exist_ok=True)
+        os.makedirs(pb_dir, exist_ok=True)
+
+        with open(os.path.join(tr_dir, "transcript.jsonl"), "w", encoding="utf-8") as f:
+            f.write(json.dumps({"role": "user", "content": "请帮我排查问题" * 200}, ensure_ascii=False) + "\n")
+            f.write(json.dumps({"role": "assistant", "content": "已完成分析结果" * 300}, ensure_ascii=False) + "\n")
+        with open(os.path.join(pb_dir, f"{cid_pb}.pb"), "wb") as f:
+            f.write(b"x" * 42000)
+
+        with patch.dict(os.environ, self._desktop_env(), clear=True):
+            st_tr = desktop_bridge.get_desktop_conversation_context_stats(cid_tr)
+            st_pb = desktop_bridge.get_desktop_conversation_context_stats(cid_pb)
+            self.assertIsNotNone(st_tr)
+            self.assertEqual(st_tr["source"], "transcript")
+            self.assertEqual(st_tr["steps_count"], 2)
+            self.assertGreater(st_tr["total_tokens"], 1000)
+
+            self.assertIsNotNone(st_pb)
+            self.assertEqual(st_pb["source"], "pb_est")
+            self.assertGreater(st_pb["total_tokens"], 5000)
+
+            convs = [
+                {"id": cid_tr, "title": "Transcript 会话", "run_state": "RUN_STATE_IDLE"},
+                {"id": cid_pb, "title": "PB 会话", "run_state": "RUN_STATE_IDLE"},
+            ]
+            card = build_desktop_panel_card(
+                convs,
+                expanded_id=cid_tr,
+                ls_health={"online": True, "app_running": True},
+            )
+            card_str = json.dumps(card, ensure_ascii=False)
+            self.assertIn("K(", card_str)
+            self.assertIn("📊 上下文：", card_str)
+            self.assertIn("2 步", card_str)
+            self.assertIn("~10.0K", card_str)
+
+            # `/job` opens the panel card directly in desktop mode
+            sent_cards = []
+
+            async def _run_job():
+                with patch.object(commands, "is_admin", return_value=True), \
+                     patch.object(commands, "send_interactive_card_sdk", side_effect=lambda mid, c: sent_cards.append(c)), \
+                     patch.object(desktop_bridge, "list_desktop_conversations", return_value=convs), \
+                     patch.object(desktop_bridge, "probe_desktop_ls_health", return_value={"online": True, "app_running": True}):
+                    handled, _ = await commands.handle_slash_command("/job", "m_job", "oc_test", {}, {}, {})
+                    self.assertTrue(handled)
+
+            asyncio.run(_run_job())
+            self.assertEqual(len(sent_cards), 1)
+            self.assertIn("Transcript 会话", json.dumps(sent_cards[0], ensure_ascii=False))
 
 
 if __name__ == "__main__":

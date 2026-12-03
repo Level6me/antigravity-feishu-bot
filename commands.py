@@ -1874,13 +1874,13 @@ async def handle_slash_command(user_text, message_id, chat_id, session_data, run
         )
         return True, user_text
 
-    elif first_word.lower() == "/desktop":
+    elif first_word.lower() in ("/job", "/desktop"):
         if not config.is_desktop_flavor():
             await asyncio.get_running_loop().run_in_executor(
                 None,
                 lambda: send_reply_sdk(
                     message_id,
-                    "ℹ️ `/desktop` 为 **Antigravity 桌面端专属指令**，当前机器人运行于 CLI 模式，暂未启用。",
+                    f"ℹ️ `{first_word}` 为 **Antigravity 桌面端专属指令**，当前机器人运行于 CLI 模式，暂未启用。",
                 ),
             )
             return True, user_text
@@ -1948,7 +1948,7 @@ async def handle_slash_command(user_text, message_id, chat_id, session_data, run
                 ls_status = (
                     f"🔴 未启动 (`{ls_addr}`)" if ls_addr else "⚪ 未启动"
                 )
-            start_hint = "\n\n💡 桌面端尚未启动，可发送 `/desktop start`（或 `/launch`）一键启动。" if (not ls_info.get("online") and not app_running) else ""
+            start_hint = "\n\n💡 桌面端尚未启动，可发送 `/job start`（或 `/launch`）一键启动。" if (not ls_info.get("online") and not app_running) else ""
             msg = (
                 "🖥️ **Antigravity 桌面端联动状态**\n\n"
                 f"• Desktop LS 状态：{ls_status}\n"

@@ -28,6 +28,38 @@ def _format_short_time(raw: str) -> str:
     return s[:16]
 
 
+def _format_compact_tokens(num: int) -> str:
+    n = max(0, int(num or 0))
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}K"
+    return str(n)
+
+
+def _format_ctx_badge(ctx: Optional[Dict[str, Any]]) -> str:
+    if not isinstance(ctx, dict) or not ctx.get("total_tokens"):
+        return ""
+    pct = float(ctx.get("total_pct") or 0.0)
+    tok_s = _format_compact_tokens(int(ctx.get("total_tokens") or 0))
+    dot = "🔴" if pct >= 80.0 else ("🟠" if pct >= 50.0 else "🟢")
+    prefix = "~" if ctx.get("source") == "pb_est" else ""
+    return f" · {dot} {prefix}{tok_s}({pct:.1f}%)"
+
+
+def _format_ctx_detail(ctx: Optional[Dict[str, Any]]) -> str:
+    if not isinstance(ctx, dict) or not ctx.get("total_tokens"):
+        return ""
+    total_tok = int(ctx.get("total_tokens") or 0)
+    max_tok = int(ctx.get("max_tokens") or 1_000_000)
+    pct = float(ctx.get("total_pct") or 0.0)
+    filled = max(0, min(8, int(round((pct / 100.0) * 8))))
+    bar = "🟩" * filled + "⬜" * (8 - filled)
+    steps = int(ctx.get("steps_count") or 0)
+    step_s = f" · {steps} 步" if steps > 0 else " · 估算"
+    return f"\n📊 上下文：{bar} `{_format_compact_tokens(total_tok)} / {_format_compact_tokens(max_tok)}` ({pct:.1f}%{step_s})"
+
+
 def _btn(
     label: str,
     value: Dict[str, Any],
@@ -301,14 +333,24 @@ def build_desktop_panel_card(
                 upd_short = _format_short_time(str(conv.get("update_time") or ""))
                 time_tag = f" · {upd_short}" if upd_short else ""
 
-                line = f"**{idx}. {bound_prefix}{title}**\n<font color='grey'>{st_badge} · {short_id}{time_tag}</font>"
+                ctx_stats = conv.get("context_stats")
+                if ctx_stats is None and cid:
+                    try:
+                        from utils.desktop_bridge import get_desktop_conversation_context_stats
+                        ctx_stats = get_desktop_conversation_context_stats(cid)
+                    except Exception:
+                        ctx_stats = None
+                ctx_badge = _format_ctx_badge(ctx_stats)
+
+                line = f"**{idx}. {bound_prefix}{title}**\n<font color='grey'>{st_badge} · {short_id}{time_tag}{ctx_badge}</font>"
                 if conv.get("snippet"):
                     line += f"\n> {_truncate(str(conv['snippet']), 120)}"
                 if expanded_id and cid == expanded_id:
                     tags = conv.get("tags") or []
                     tag_line = f"\n🏷️ `{', '.join(str(t) for t in tags[:6])}`" if tags else ""
+                    ctx_detail = _format_ctx_detail(ctx_stats)
                     prev_line = f"\n💬 {_truncate(expanded_preview, 200)}" if expanded_preview else ""
-                    line += f"\n🆔 `{cid}`{tag_line}{prev_line}"
+                    line += f"\n🆔 `{cid}`{ctx_detail}{tag_line}{prev_line}"
 
                 elements.append({"tag": "markdown", "content": line})
 

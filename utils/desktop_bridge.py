@@ -1874,3 +1874,128 @@ def list_desktop_native_schedules() -> List[Dict[str, Any]]:
                 "source": p,
             })
     return tasks
+
+
+_DESKTOP_CTX_CACHE: Dict[str, Tuple[float, int, Dict[str, Any]]] = {}
+
+
+def _estimate_tokens_fast(text: str) -> int:
+    if not text:
+        return 0
+    byte_len = len(text.encode("utf-8", errors="ignore"))
+    char_len = len(text)
+    non_ascii = max(0, (byte_len - char_len) // 2)
+    ascii_chars = max(0, char_len - non_ascii)
+    return max(1, int(non_ascii * 1.2 + ascii_chars * 0.28))
+
+
+def get_desktop_conversation_context_stats(conv_id: str, *, max_tokens: int = 1_000_000) -> Optional[Dict[str, Any]]:
+    """Fast local estimation of context window usage for a Desktop conversation ID.
+
+    Reads `brain/<conv_id>/.system_generated/logs/transcript.jsonl` (cached by mtime+size),
+    with a lightweight fallback to `conversations/<conv_id>.pb` size estimation when no
+    transcript log exists yet.
+    """
+    cid = (conv_id or "").strip()
+    if not cid or "/" in cid or "\\" in cid or ".." in cid:
+        return None
+
+    win_max = max(1, int(max_tokens or 1_000_000))
+    homes: List[str] = []
+    for h in (config.get_antigravity_desktop_home(), config.get_antigravity_home()):
+        if h and h not in homes:
+            homes.append(h)
+
+    # 1. Prefer transcript.jsonl / transcript_full.jsonl
+    transcript_path = ""
+    for home in homes:
+        for fname in ("transcript.jsonl", "transcript_full.jsonl"):
+            cand = os.path.join(home, "brain", cid, ".system_generated", "logs", fname)
+            if os.path.isfile(cand):
+                transcript_path = cand
+                break
+        if transcript_path:
+            break
+
+    if transcript_path:
+        try:
+            st = os.stat(transcript_path)
+            cache_key = f"tr:{transcript_path}:{win_max}"
+            cached = _DESKTOP_CTX_CACHE.get(cache_key)
+            if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
+                return dict(cached[2])
+
+            user_tok = 0
+            agent_tok = 0
+            tool_tok = 0
+            steps = 0
+            with open(transcript_path, "r", encoding="utf-8", errors="ignore") as f:
+                for raw_line in f:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    steps += 1
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        agent_tok += _estimate_tokens_fast(line)
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    role = str(obj.get("role") or obj.get("type") or "").lower()
+                    content = obj.get("content") or obj.get("text") or obj.get("message") or ""
+                    if not isinstance(content, str):
+                        content = json.dumps(content, ensure_ascii=False)
+                    tok = _estimate_tokens_fast(content)
+                    if "user" in role:
+                        user_tok += tok
+                    elif "tool" in role or "function" in role:
+                        tool_tok += tok
+                    else:
+                        agent_tok += tok
+
+            total_tok = user_tok + agent_tok + tool_tok
+            pct = round(min(100.0, (total_tok / win_max) * 100.0), 1)
+            res = {
+                "conv_id": cid,
+                "total_tokens": total_tok,
+                "max_tokens": win_max,
+                "total_pct": pct,
+                "user_tokens": user_tok,
+                "agent_tokens": agent_tok,
+                "tool_tokens": tool_tok,
+                "steps_count": steps,
+                "source": "transcript",
+            }
+            if len(_DESKTOP_CTX_CACHE) > 256:
+                _DESKTOP_CTX_CACHE.clear()
+            _DESKTOP_CTX_CACHE[cache_key] = (st.st_mtime, st.st_size, res)
+            return dict(res)
+        except Exception as exc:
+            log.debug(f"[DesktopBridge] Failed reading transcript stats for {cid}: {exc}")
+
+    # 2. Lightweight fallback: conversations/<cid>.pb size estimation
+    for home in homes:
+        pb_path = os.path.join(home, "conversations", f"{cid}.pb")
+        if os.path.isfile(pb_path):
+            try:
+                st = os.stat(pb_path)
+                if st.st_size <= 0:
+                    return None
+                est_tok = max(1, int(st.st_size / 4.2))
+                pct = round(min(100.0, (est_tok / win_max) * 100.0), 1)
+                return {
+                    "conv_id": cid,
+                    "total_tokens": est_tok,
+                    "max_tokens": win_max,
+                    "total_pct": pct,
+                    "user_tokens": 0,
+                    "agent_tokens": 0,
+                    "tool_tokens": 0,
+                    "steps_count": 0,
+                    "source": "pb_est",
+                }
+            except Exception:
+                return None
+
+    return None
