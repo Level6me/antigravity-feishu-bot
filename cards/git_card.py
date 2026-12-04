@@ -166,6 +166,8 @@ def build_git_panel_card(
     commit_detail_text: str = "",
     show_diff: bool = False,
     diff_preview: str = "",
+    show_commit_form: bool = False,
+    show_branch_form: bool = False,
     notice: str = "",
     notice_level: str = "info",
     can_write: bool = False,
@@ -482,50 +484,72 @@ def build_git_panel_card(
             })
             elements.append(_row(ai_cols, flex_mode="bisect" if len(ai_cols) == 2 else "none"))
 
-        # 3f. Collapsible Manual Commit Drawer (keeps main screen clean)
+        # 3f. On-demand Manual Commit Form (top-level form; Feishu Card 2.0 forbids form inside collapsible_panel)
         if can_write and is_dirty and not has_conflicts and not is_busy:
-            commit_form = {
-                "tag": "form",
-                "name": "git_commit_form",
-                "elements": [
-                    {
-                        "tag": "input",
-                        "name": "commit_message",
-                        "required": True,
-                        "width": "fill",
-                        "max_length": 200,
-                        "label": {"tag": "plain_text", "content": "提交信息（自动 git add -A）"},
-                        "placeholder": {"tag": "plain_text", "content": "如：feat(git): refine interactive card layout"},
-                    },
-                    {
-                        "tag": "select_static",
-                        "name": "commit_mode",
-                        "initial_option": "commit_only",
-                        "placeholder": {"tag": "plain_text", "content": "提交后动作"},
-                        "options": [
-                            {"text": {"tag": "plain_text", "content": "📝 仅本地提交 (Commit)"}, "value": "commit_only"},
-                            {"text": {"tag": "plain_text", "content": "🚀 提交并推送远端 (Commit & Push)"}, "value": "commit_push"},
-                        ],
-                    },
-                    {
-                        "tag": "button",
-                        "name": "git_commit_submit_btn",
-                        "text": {"tag": "plain_text", "content": "✅ 立即提交"},
-                        "type": "primary",
-                        "size": "small",
-                        "width": "fill",
-                        "action_type": "form_submit",
-                        "value": {"action": "git_commit_submit"},
-                    },
-                ],
-            }
-            elements.append(
-                build_collapsible_panel(
-                    "📝 **手动提交**（自定义 Commit Message）",
-                    [commit_form],
-                    expanded=False,
+            if not show_commit_form:
+                elements.append(
+                    _row([
+                        _col(
+                            _btn(
+                                "📝 手动提交（自定义 Commit 信息）",
+                                {"action": "git_toggle_commit_form", "show": True},
+                            )
+                        )
+                    ])
                 )
-            )
+            else:
+                elements.append({"tag": "hr"})
+                elements.append(
+                    _row([
+                        _col(
+                            {"tag": "markdown", "content": "📝 **手动提交** <font color='grey'>（自动 `git add -A`）</font>"},
+                            weight=1,
+                            vertical_align="center",
+                        ),
+                        _col(
+                            _btn("✖ 收起", {"action": "git_toggle_commit_form", "show": False}, width="default"),
+                            auto=True,
+                            vertical_align="center",
+                        ),
+                    ])
+                )
+                elements.append({
+                    "tag": "form",
+                    "name": "git_commit_form",
+                    "elements": [
+                        {
+                            "tag": "input",
+                            "name": "commit_message",
+                            "required": True,
+                            "width": "fill",
+                            "max_length": 200,
+                            "label": {"tag": "plain_text", "content": "提交信息 (Commit Message)"},
+                            "placeholder": {"tag": "plain_text", "content": "如：feat(git): refine interactive card layout"},
+                        },
+                        {
+                            "tag": "select_static",
+                            "name": "commit_mode",
+                            "initial_option": "commit_only",
+                            "placeholder": {"tag": "plain_text", "content": "提交后动作"},
+                            "options": [
+                                {"text": {"tag": "plain_text", "content": "📝 仅本地提交 (Commit)"}, "value": "commit_only"},
+                                {"text": {"tag": "plain_text", "content": "🚀 提交并推送远端 (Commit & Push)"}, "value": "commit_push"},
+                            ],
+                        },
+                        _row([
+                            _col({
+                                "tag": "button",
+                                "name": "git_commit_submit_btn",
+                                "text": {"tag": "plain_text", "content": "✅ 立即提交"},
+                                "type": "primary",
+                                "size": "small",
+                                "width": "fill",
+                                "action_type": "form_submit",
+                                "value": {"action": "git_commit_submit"},
+                            })
+                        ]),
+                    ],
+                })
 
         # 3g. Collapsible Danger Drawer (admin-only discard with confirmation modal)
         if is_admin_user and unstaged and not is_busy:
@@ -593,38 +617,60 @@ def build_git_panel_card(
                 elements.append(_build_pager_row("branches", cur_page, total_pages))
 
         if can_write:
-            create_form = {
-                "tag": "form",
-                "name": "git_create_branch_form",
-                "elements": [
-                    {
-                        "tag": "input",
-                        "name": "new_branch_name",
-                        "required": True,
-                        "width": "fill",
-                        "max_length": 100,
-                        "label": {"tag": "plain_text", "content": "新分支名称"},
-                        "placeholder": {"tag": "plain_text", "content": "例如：feat/new-git-console"},
-                    },
-                    {
-                        "tag": "button",
-                        "name": "git_create_branch_btn",
-                        "text": {"tag": "plain_text", "content": "🌿 创建并切换"},
-                        "type": "primary",
-                        "size": "small",
-                        "width": "fill",
-                        "action_type": "form_submit",
-                        "value": {"action": "git_create_branch_submit"},
-                    },
-                ],
-            }
-            elements.append(
-                build_collapsible_panel(
-                    "➕ **新建并切换分支**",
-                    [create_form],
-                    expanded=False,
+            elements.append({"tag": "hr"})
+            if not show_branch_form:
+                elements.append(
+                    _row([
+                        _col(
+                            _btn(
+                                "➕ 新建并切换分支",
+                                {"action": "git_toggle_branch_form", "show": True, "page": cur_page},
+                            )
+                        )
+                    ])
                 )
-            )
+            else:
+                elements.append(
+                    _row([
+                        _col({"tag": "markdown", "content": "➕ **新建并切换分支**"}, weight=1, vertical_align="center"),
+                        _col(
+                            _btn(
+                                "✖ 收起",
+                                {"action": "git_toggle_branch_form", "show": False, "page": cur_page},
+                                width="default",
+                            ),
+                            auto=True,
+                            vertical_align="center",
+                        ),
+                    ])
+                )
+                elements.append({
+                    "tag": "form",
+                    "name": "git_create_branch_form",
+                    "elements": [
+                        {
+                            "tag": "input",
+                            "name": "new_branch_name",
+                            "required": True,
+                            "width": "fill",
+                            "max_length": 100,
+                            "label": {"tag": "plain_text", "content": "新分支名称"},
+                            "placeholder": {"tag": "plain_text", "content": "例如：feat/new-git-console"},
+                        },
+                        _row([
+                            _col({
+                                "tag": "button",
+                                "name": "git_create_branch_btn",
+                                "text": {"tag": "plain_text", "content": "🌿 创建并切换"},
+                                "type": "primary",
+                                "size": "small",
+                                "width": "fill",
+                                "action_type": "form_submit",
+                                "value": {"action": "git_create_branch_submit"},
+                            })
+                        ]),
+                    ],
+                })
 
     else:
         # TAB 3: COMMIT LOG

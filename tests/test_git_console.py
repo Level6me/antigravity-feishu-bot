@@ -93,32 +93,64 @@ class TestGitConsoleAndSynergy(unittest.TestCase):
         with open(os.path.join(self.repo_dir, "README.md"), "a", encoding="utf-8") as f:
             f.write("dirty line\n")
 
+        def _assert_no_form_in_collapsible(card_payload: dict) -> None:
+            def _walk(node, in_collapsible: bool = False):
+                if isinstance(node, dict):
+                    tag = node.get("tag")
+                    if in_collapsible and tag == "form":
+                        self.fail("Feishu Card 2.0 forbids `form` nested inside `collapsible_panel` (ErrCode 200621)")
+                    next_in = in_collapsible or (tag == "collapsible_panel")
+                    for v in node.values():
+                        _walk(v, next_in)
+                elif isinstance(node, list):
+                    for item in node:
+                        _walk(item, in_collapsible)
+            _walk(card_payload.get("body", {}))
+
         snap = git_manager.get_git_status_snapshot(self.repo_dir)
         card = CardBuilder.build_git_panel_card(snap, active_tab="status", can_write=True, is_admin_user=True)
         self.assertEqual(card.get("schema"), "2.0")
         self.assertTrue(card["config"]["update_multi"])
+        _assert_no_form_in_collapsible(card)
         body_els = card["body"]["elements"]
         self.assertTrue(any(el.get("tag") == "collapsible_panel" for el in body_els))
         card_json = json.dumps(card, ensure_ascii=False)
         self.assertIn("git_ai_commit", card_json)
         self.assertIn("git_ai_review", card_json)
-        self.assertIn("git_commit_submit", card_json)
+        self.assertIn("git_toggle_commit_form", card_json)
         self.assertIn('"_card_schema": "2.0"', card_json)
+
+        # Expanded manual commit form renders as top-level `form` (never inside collapsible_panel)
+        card_commit = CardBuilder.build_git_panel_card(
+            snap, active_tab="status", show_commit_form=True, can_write=True, is_admin_user=True
+        )
+        _assert_no_form_in_collapsible(card_commit)
+        self.assertTrue(any(el.get("tag") == "form" for el in card_commit["body"]["elements"]))
+        self.assertIn("git_commit_submit", json.dumps(card_commit, ensure_ascii=False))
 
         # Conflict snapshot renders AI conflict resolution button
         snap_conf = dict(snap)
         snap_conf["conflicts"] = ["README.md"]
         card_conf = CardBuilder.build_git_panel_card(snap_conf, active_tab="status", can_write=True, is_admin_user=True)
         self.assertEqual(card_conf.get("schema"), "2.0")
+        _assert_no_form_in_collapsible(card_conf)
         self.assertIn("git_ai_resolve_conflict", json.dumps(card_conf, ensure_ascii=False))
 
-        # Branches & log tabs render Card 2.0 with full-width expanded commit detail
+        # Branches & log tabs render Card 2.0 with top-level create form and full-width expanded commit detail
         branches = git_manager.list_git_branches(self.repo_dir)
         card_br = CardBuilder.build_git_panel_card(
             snap, active_tab="branches", branches=branches, can_write=True, is_admin_user=True
         )
         self.assertEqual(card_br.get("schema"), "2.0")
-        self.assertIn("git_create_branch_submit", json.dumps(card_br, ensure_ascii=False))
+        _assert_no_form_in_collapsible(card_br)
+        self.assertIn("git_toggle_branch_form", json.dumps(card_br, ensure_ascii=False))
+
+        card_br_form = CardBuilder.build_git_panel_card(
+            snap, active_tab="branches", branches=branches, show_branch_form=True, can_write=True, is_admin_user=True
+        )
+        _assert_no_form_in_collapsible(card_br_form)
+        self.assertTrue(any(el.get("tag") == "form" for el in card_br_form["body"]["elements"]))
+        self.assertIn("git_create_branch_submit", json.dumps(card_br_form, ensure_ascii=False))
 
         commits = git_manager.list_git_commits(self.repo_dir, limit=10)
         sh0 = commits[0]["short_hash"]

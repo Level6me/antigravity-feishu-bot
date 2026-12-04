@@ -46,6 +46,8 @@ _GIT_READ_ACTIONS = frozenset({
     "git_refresh",
     "git_diff_toggle",
     "git_commit_detail",
+    "git_toggle_commit_form",
+    "git_toggle_branch_form",
     "git_ai_review",
 })
 
@@ -94,6 +96,8 @@ async def render_git_card(
     page: int = 1,
     expanded_commit: str = "",
     show_diff: bool = False,
+    show_commit_form: bool = False,
+    show_branch_form: bool = False,
     notice: str = "",
     notice_level: str = "info",
     workspace_dir: str = "",
@@ -129,6 +133,8 @@ async def render_git_card(
         commit_detail_text=commit_detail_text,
         show_diff=show_diff,
         diff_preview=diff_preview,
+        show_commit_form=show_commit_form,
+        show_branch_form=show_branch_form,
         notice=notice,
         notice_level=notice_level,
         can_write=_can_write_git(chat_id),
@@ -538,6 +544,26 @@ def handle_git_card_action(
             lambda: render_git_card(chat_id, active_tab="status", show_diff=show),
             card_message_id,
             "已展开 Diff 预览" if show else "已收起 Diff 预览",
+        )
+
+    if action == "git_toggle_commit_form":
+        show = bool(val.get("show", True))
+        return _smart_git_response(
+            lambda: render_git_card(chat_id, active_tab="status", show_commit_form=show),
+            card_message_id,
+            "已展开手动提交表单" if show else "已收起手动提交表单",
+        )
+
+    if action == "git_toggle_branch_form":
+        show = bool(val.get("show", True))
+        try:
+            page = max(1, int(val.get("page") or 1))
+        except (TypeError, ValueError):
+            page = 1
+        return _smart_git_response(
+            lambda: render_git_card(chat_id, active_tab="branches", page=page, show_branch_form=show),
+            card_message_id,
+            "已展开新建分支表单" if show else "已收起新建分支表单",
         )
 
     if action == "git_commit_detail":
