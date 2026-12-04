@@ -5,6 +5,8 @@ import asyncio
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 import json
 import os
+import threading
+import time
 from typing import Any, Dict, Optional
 
 from lark_oapi.event.callback.model.p2_card_action_trigger import P2CardActionTriggerResponse
@@ -23,11 +25,20 @@ from utils.git_manager import (
     git_commit_all,
     git_discard_unstaged,
     git_pull,
+    git_pull_streaming,
     git_push,
+    git_push_streaming,
     git_stash_op,
     list_git_branches,
     list_git_commits,
 )
+
+# Per-repo active streaming op guard (`realpath(ws) -> op_name`)
+_ACTIVE_GIT_OPS: Dict[str, str] = {}
+_ACTIVE_OPS_LOCK = threading.Lock()
+_PROGRESS_PATCH_MIN_INTERVAL = 0.9
+_PROGRESS_STAGE_MIN_INTERVAL = 0.5
+_FAST_SYNC_GRACE_SEC = 0.35
 
 _GIT_READ_ACTIONS = frozenset({
     "git_tab",
@@ -86,6 +97,8 @@ async def render_git_card(
     notice: str = "",
     notice_level: str = "info",
     workspace_dir: str = "",
+    progress: Optional[Dict[str, Any]] = None,
+    op_log: str = "",
 ) -> Dict[str, Any]:
     ws_dir = workspace_dir or await _resolve_chat_workspace(chat_id)
     snap = await asyncio.to_thread(get_git_status_snapshot, ws_dir)
@@ -120,7 +133,266 @@ async def render_git_card(
         notice_level=notice_level,
         can_write=_can_write_git(chat_id),
         is_admin_user=is_admin(chat_id),
+        progress=progress,
+        op_log=op_log,
     )
+
+
+async def _run_streaming_git_op_coroutine(
+    chat_id: str,
+    card_message_id: str,
+    op: str,
+    title: str,
+    *,
+    commit_msg: str = "",
+    wait_grace_sec: float = _FAST_SYNC_GRACE_SEC,
+) -> tuple:
+    """Coordinate a streaming `git pull` / `git push` / `commit & push` with live throttled PATCHes.
+
+    Returns a tuple describing immediate WS response state:
+      - ("busy", running_op_name)
+      - ("done", (final_card, final_level, final_toast))
+      - ("running", initial_progress_card)
+    """
+    ws = await _resolve_chat_workspace(chat_id)
+    lock_key = os.path.realpath(ws) if ws and os.path.exists(ws) else ws
+
+    with _ACTIVE_OPS_LOCK:
+        existing_op = _ACTIVE_GIT_OPS.get(lock_key)
+        if existing_op:
+            return ("busy", existing_op)
+        _ACTIVE_GIT_OPS[lock_key] = op
+
+    can_write = _can_write_git(chat_id)
+    is_admin_user = is_admin(chat_id)
+    try:
+        base_snap = await asyncio.to_thread(get_git_status_snapshot, ws)
+    except Exception:
+        with _ACTIVE_OPS_LOCK:
+            _ACTIVE_GIT_OPS.pop(lock_key, None)
+        raise
+
+    started_at = time.monotonic()
+    latest_prog: Dict[str, Any] = {
+        "op": op,
+        "title": title,
+        "stage": "正在提交本地变更…" if op == "commit_push" else "正在连接远端…",
+        "percent": 5,
+        "detail": "",
+        "elapsed": 0.0,
+        "lines": [],
+    }
+    dirty_evt = asyncio.Event()
+    state = {"handed_to_bg": wait_grace_sec <= 0.0}
+
+    def _build_prog_card() -> Dict[str, Any]:
+        snap_copy = dict(latest_prog)
+        snap_copy["lines"] = list(latest_prog.get("lines") or [])
+        return CardBuilder.build_git_panel_card(
+            base_snap,
+            active_tab="status",
+            can_write=can_write,
+            is_admin_user=is_admin_user,
+            progress=snap_copy,
+        )
+
+    def _on_progress(p: Dict[str, Any]) -> None:
+        latest_prog["stage"] = str(p.get("stage") or latest_prog["stage"])
+        latest_prog["percent"] = max(int(latest_prog.get("percent") or 0), int(p.get("percent") or 0))
+        latest_prog["detail"] = str(p.get("detail") or "")
+        latest_prog["elapsed"] = round(time.monotonic() - started_at, 1)
+        if p.get("lines") is not None:
+            latest_prog["lines"] = list(p["lines"])
+        dirty_evt.set()
+
+    async def _patch_card(card_payload: Dict[str, Any]) -> None:
+        if not card_message_id or not card_payload:
+            return
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, lambda: patch_interactive_card_sdk(card_message_id, card_payload))
+
+    async def _patcher_loop() -> None:
+        # Let synchronous WS callback return its initial running card before first bg PATCH
+        await asyncio.sleep(max(0.45, wait_grace_sec + 0.15))
+        last_patch_ts = 0.0
+        last_stage = ""
+        last_key = None
+        while True:
+            try:
+                await asyncio.wait_for(dirty_evt.wait(), timeout=1.0)
+            except asyncio.TimeoutError:
+                pass
+            dirty_evt.clear()
+            if not state["handed_to_bg"]:
+                continue
+
+            now = time.monotonic()
+            latest_prog["elapsed"] = round(now - started_at, 1)
+            cur_stage = str(latest_prog.get("stage") or "")
+            stage_changed = bool(cur_stage and cur_stage != last_stage)
+            min_gap = _PROGRESS_STAGE_MIN_INTERVAL if stage_changed else _PROGRESS_PATCH_MIN_INTERVAL
+            if last_patch_ts > 0 and (now - last_patch_ts) < min_gap:
+                await asyncio.sleep(min_gap - (now - last_patch_ts))
+                now = time.monotonic()
+                latest_prog["elapsed"] = round(now - started_at, 1)
+
+            cur_key = (
+                latest_prog.get("stage"),
+                latest_prog.get("percent"),
+                latest_prog.get("detail"),
+                int(latest_prog.get("elapsed") or 0),
+                tuple(latest_prog.get("lines") or ()),
+            )
+            if cur_key == last_key:
+                continue
+
+            try:
+                await _patch_card(_build_prog_card())
+                last_patch_ts = time.monotonic()
+                last_stage = str(latest_prog.get("stage") or "")
+                last_key = cur_key
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning(f"[GitActions] Progress PATCH failed: {exc}")
+
+    async def _worker() -> tuple:
+        patcher_task = asyncio.create_task(_patcher_loop())
+        try:
+            full_log = ""
+            if op == "pull":
+                ok, msg, has_conf, full_log = await git_pull_streaming(ws, on_progress=_on_progress)
+                level = "success" if ok else ("warning" if has_conf else "error")
+            elif op == "push":
+                ok, msg, full_log = await git_push_streaming(ws, on_progress=_on_progress)
+                level = "success" if ok else "error"
+            elif op == "commit_push":
+                ok_cm, cm_msg = await asyncio.to_thread(git_commit_all, ws, commit_msg, push_after=False)
+                if not ok_cm:
+                    ok, msg, level = False, cm_msg, "error"
+                else:
+                    latest_prog["stage"] = "本地已提交，正在推送远端…"
+                    latest_prog["percent"] = 12
+                    latest_prog["lines"] = [cm_msg]
+                    dirty_evt.set()
+                    ok_p, p_msg, full_log = await git_push_streaming(ws, on_progress=_on_progress)
+                    if ok_p:
+                        ok, msg, level = True, f"{cm_msg} · {p_msg}", "success"
+                    else:
+                        ok, msg, level = False, f"{cm_msg}，但 {p_msg}", "error"
+            else:
+                ok, msg, level = False, f"不支持的流式操作: {op}", "error"
+
+            elapsed_total = round(time.monotonic() - started_at, 1)
+            final_notice = f"{msg}（耗时 {elapsed_total:.1f}s）"
+        except Exception as exc:
+            log.error(f"[GitActions] Streaming git op ({op}) crashed: {exc}", exc_info=True)
+            final_notice = f"Git {op} 执行异常：{str(exc)[:180]}"
+            level = "error"
+            full_log = str(exc)
+        finally:
+            patcher_task.cancel()
+            await asyncio.gather(patcher_task, return_exceptions=True)
+            with _ACTIVE_OPS_LOCK:
+                _ACTIVE_GIT_OPS.pop(lock_key, None)
+
+        final_card = await render_git_card(
+            chat_id,
+            active_tab="status",
+            notice=final_notice,
+            notice_level=level,
+            workspace_dir=ws,
+            op_log=full_log,
+        )
+        if state["handed_to_bg"]:
+            # Ensure Feishu finishes applying synchronous initial running card if op ended right after grace window
+            if (time.monotonic() - started_at) < (wait_grace_sec + 0.25):
+                await asyncio.sleep(0.2)
+            try:
+                await _patch_card(final_card)
+            except Exception as exc:
+                log.error(f"[GitActions] Final git PATCH failed: {exc}")
+        return (final_card, level, final_notice[:60])
+
+    worker_task = asyncio.create_task(_worker())
+
+    if wait_grace_sec <= 0.0:
+        return ("running", _build_prog_card())
+
+    try:
+        res = await asyncio.wait_for(asyncio.shield(worker_task), timeout=wait_grace_sec)
+        return ("done", res)
+    except asyncio.TimeoutError:
+        state["handed_to_bg"] = True
+        return ("running", _build_prog_card())
+
+
+def _launch_streaming_git_op(
+    chat_id: str,
+    card_message_id: str,
+    op: str,
+    title: str,
+    toast_text: str,
+    *,
+    commit_msg: str = "",
+) -> P2CardActionTriggerResponse:
+    """Launch a streaming git pull/push/commit_push with live `□■` progress in the card."""
+    if asyncio._get_running_loop() is None and app_state.main_loop and app_state.main_loop.is_running():
+        fut = asyncio.run_coroutine_threadsafe(
+            _run_streaming_git_op_coroutine(
+                chat_id,
+                card_message_id,
+                op,
+                title,
+                commit_msg=commit_msg,
+                wait_grace_sec=_FAST_SYNC_GRACE_SEC,
+            ),
+            app_state.main_loop,
+        )
+        try:
+            outcome = fut.result(timeout=2.2)
+        except FuturesTimeoutError:
+            return P2CardActionTriggerResponse({"toast": {"type": "info", "content": toast_text}})
+        except Exception as exc:
+            log.error(f"[GitActions] Streaming op launch failed: {exc}", exc_info=True)
+            return P2CardActionTriggerResponse({"toast": {"type": "error", "content": f"Git 操作启动失败：{str(exc)[:80]}"}})
+
+        kind, payload = outcome
+        if kind == "busy":
+            return P2CardActionTriggerResponse({
+                "toast": {"type": "warning", "content": f"⏳ 当前仓库正在执行 git {payload}，请稍候…"}
+            })
+
+        from cards.common import adapt_card_for_message
+        if kind == "done":
+            final_card, final_level, final_toast = payload
+            return P2CardActionTriggerResponse({
+                "card": {"type": "raw", "data": adapt_card_for_message(final_card, message_id=card_message_id)},
+                "toast": {"type": final_level, "content": final_toast},
+            })
+        # kind == "running": synchronously show the live □■ progress card while bg task streams PATCH updates
+        return P2CardActionTriggerResponse({
+            "card": {"type": "raw", "data": adapt_card_for_message(payload, message_id=card_message_id)},
+            "toast": {"type": "info", "content": toast_text},
+        })
+
+    # In-loop fallback (e.g. unit tests)
+    async def _bg_start():
+        outcome = await _run_streaming_git_op_coroutine(
+            chat_id,
+            card_message_id,
+            op,
+            title,
+            commit_msg=commit_msg,
+            wait_grace_sec=0.0,
+        )
+        if outcome[0] == "running" and card_message_id:
+            await asyncio.get_running_loop().run_in_executor(
+                None, lambda: patch_interactive_card_sdk(card_message_id, outcome[1])
+            )
+
+    app_state.schedule_bg_coro(_bg_start, label=f"GitStream:{op}")
+    return P2CardActionTriggerResponse({"toast": {"type": "info", "content": toast_text}})
 
 
 def _smart_git_response(
@@ -281,34 +553,22 @@ def handle_git_card_action(
         )
 
     if action == "git_pull":
-        async def _do_pull():
-            ws = await _resolve_chat_workspace(chat_id)
-            ok, msg, has_conf = await asyncio.to_thread(git_pull, ws)
-            card = await render_git_card(
-                chat_id,
-                active_tab="status",
-                notice=msg,
-                notice_level="success" if ok else ("warning" if has_conf else "error"),
-                workspace_dir=ws,
-            )
-            return card, ("success" if ok else "warning" if has_conf else "error"), msg[:60]
-
-        return _smart_git_response(_do_pull, card_message_id, "正在执行 git pull...", sync_timeout=2.2)
+        return _launch_streaming_git_op(
+            chat_id,
+            card_message_id,
+            "pull",
+            "正在执行 git pull…",
+            "⏳ 正在拉取远端更新，卡片将实时刷新进度…",
+        )
 
     if action == "git_push":
-        async def _do_push():
-            ws = await _resolve_chat_workspace(chat_id)
-            ok, msg = await asyncio.to_thread(git_push, ws)
-            card = await render_git_card(
-                chat_id,
-                active_tab="status",
-                notice=msg,
-                notice_level="success" if ok else "error",
-                workspace_dir=ws,
-            )
-            return card, ("success" if ok else "error"), msg[:60]
-
-        return _smart_git_response(_do_push, card_message_id, "正在执行 git push...", sync_timeout=2.2)
+        return _launch_streaming_git_op(
+            chat_id,
+            card_message_id,
+            "push",
+            "正在执行 git push…",
+            "⏳ 正在推送至远端，卡片将实时刷新进度…",
+        )
 
     if action == "git_stash":
         op = "pop" if str(val.get("op") or "push") == "pop" else "push"
@@ -333,9 +593,19 @@ def handle_git_card_action(
             return P2CardActionTriggerResponse({"toast": {"type": "error", "content": "请填写 Commit Message"}})
         push_after = str(form.get("commit_mode") or "commit_only").strip() == "commit_push"
 
+        if push_after:
+            return _launch_streaming_git_op(
+                chat_id,
+                card_message_id,
+                "commit_push",
+                "正在提交并推送远端…",
+                "⏳ 正在提交并推送，卡片将实时刷新进度…",
+                commit_msg=commit_msg,
+            )
+
         async def _do_commit():
             ws = await _resolve_chat_workspace(chat_id)
-            ok, msg = await asyncio.to_thread(git_commit_all, ws, commit_msg, push_after=push_after)
+            ok, msg = await asyncio.to_thread(git_commit_all, ws, commit_msg, push_after=False)
             card = await render_git_card(
                 chat_id,
                 active_tab="status",
@@ -348,7 +618,7 @@ def handle_git_card_action(
         return _smart_git_response(
             _do_commit,
             card_message_id,
-            "正在提交并推送..." if push_after else "正在提交变更...",
+            "正在提交变更...",
             sync_timeout=2.2,
         )
 

@@ -21,6 +21,17 @@ def _truncate(text: str, limit: int = 64) -> str:
     return s if len(s) <= limit else s[: limit - 1] + "…"
 
 
+def format_square_progress_bar(percent: int, width: int = 10) -> str:
+    """Format a compact `■`/`□` progress bar (e.g. `■■■■■■□□□□`)."""
+    pct = max(0, min(100, int(percent or 0)))
+    filled = int(round((pct / 100.0) * width))
+    if pct > 0 and filled == 0:
+        filled = 1
+    if pct < 100 and filled == width:
+        filled = width - 1
+    return "■" * filled + "□" * (width - filled)
+
+
 def _btn(
     label: str,
     value: Dict[str, Any],
@@ -29,6 +40,7 @@ def _btn(
     size: str = "small",
     width: str = "fill",
     confirm: Optional[Dict[str, Any]] = None,
+    disabled: bool = False,
 ) -> Dict[str, Any]:
     b: Dict[str, Any] = {
         "tag": "button",
@@ -40,6 +52,8 @@ def _btn(
     }
     if confirm:
         b["confirm"] = confirm
+    if disabled:
+        b["disabled"] = True
     return b
 
 
@@ -156,8 +170,10 @@ def build_git_panel_card(
     notice_level: str = "info",
     can_write: bool = False,
     is_admin_user: bool = False,
+    progress: Optional[Dict[str, Any]] = None,
+    op_log: str = "",
 ) -> Dict[str, Any]:
-    """Build the `/git` multi-tab interactive Card 2.0 console with AI synergy controls."""
+    """Build the `/git` multi-tab interactive Card 2.0 console with AI synergy & live progress."""
     tab = active_tab if active_tab in ("status", "branches", "log") else "status"
     is_repo = bool(snapshot.get("is_repo"))
     repo_name = str(snapshot.get("repo_name") or "Workspace")
@@ -179,8 +195,14 @@ def build_git_panel_card(
     total_dirty = len(conflicts) + non_conflict_cnt
     is_dirty = total_dirty > 0
 
+    prog = progress if isinstance(progress, dict) and progress else None
+    is_busy = prog is not None
+    busy_op = str(prog.get("op") or "") if prog else ""
+
     if not is_repo:
         header_tpl = "grey"
+    elif is_busy:
+        header_tpl = "wathet"
     elif has_conflicts:
         header_tpl = "red"
     elif is_dirty:
@@ -192,10 +214,38 @@ def build_git_panel_card(
 
     elements: List[Dict[str, Any]] = []
 
-    # 0. Optional feedback banner
-    if notice:
+    # 0. Optional live progress panel OR completion feedback banner
+    if prog:
+        p_title = str(prog.get("title") or (f"正在执行 git {busy_op}…" if busy_op else "正在执行 Git 操作…"))
+        p_stage = str(prog.get("stage") or "正在连接远端…")
+        p_pct = max(0, min(100, int(prog.get("percent") or 0)))
+        p_detail = str(prog.get("detail") or "").strip()
+        p_elapsed = float(prog.get("elapsed") or 0.0)
+        p_lines = [str(x) for x in (prog.get("lines") or []) if str(x).strip()][-5:]
+
+        bar_str = format_square_progress_bar(p_pct, width=10)
+        stage_suffix = f"（{sanitize_feishu_markdown(_truncate(p_detail, 48))}）" if p_detail else ""
+        prog_md = (
+            f"⏳ **{sanitize_feishu_markdown(p_title)}** · 耗时 `{p_elapsed:.1f}s`\n"
+            f"`{bar_str}` **{p_pct}%** · {sanitize_feishu_markdown(p_stage)}{stage_suffix}"
+        )
+        if p_lines:
+            safe_recent = "\n".join(p_lines).replace("```", "'''")
+            prog_md += f"\n```\n{safe_recent}\n```"
+        elements.append({"tag": "markdown", "content": prog_md})
+        elements.append({"tag": "hr"})
+    elif notice:
         n_icon = {"success": "✅", "error": "❌", "warning": "⚠️"}.get(notice_level, "ℹ️")
         elements.append({"tag": "markdown", "content": f"{n_icon} {sanitize_feishu_markdown(notice)}"})
+        if op_log and op_log.strip():
+            safe_log = op_log.strip()[-2200:].replace("```", "'''")
+            elements.append(
+                build_collapsible_panel(
+                    "📋 **本次执行日志**",
+                    [{"tag": "markdown", "content": f"```\n{safe_log}\n```"}],
+                    expanded=(notice_level == "error"),
+                )
+            )
         elements.append({"tag": "hr"})
 
     if not is_repo:
@@ -355,21 +405,25 @@ def build_git_panel_card(
         # 3c. Row 1: Aligned Sync & Diff toolbar
         row1_cols: List[Dict[str, Any]] = []
         if can_write:
+            pull_label = "⏳ Pull 中…" if (is_busy and busy_op == "pull") else (f"⬇️ Pull({behind})" if behind > 0 else "⬇️ Pull")
+            push_label = "⏳ Push 中…" if (is_busy and busy_op in ("push", "commit_push")) else (f"⬆️ Push({ahead})" if ahead > 0 else "⬆️ Push")
             row1_cols.append(
                 _col(
                     _btn(
-                        f"⬇️ Pull({behind})" if behind > 0 else "⬇️ Pull",
+                        pull_label,
                         {"action": "git_pull"},
-                        btn_type="primary" if behind > 0 else "default",
+                        btn_type="primary" if (behind > 0 and not is_busy) else "default",
+                        disabled=is_busy,
                     )
                 )
             )
             row1_cols.append(
                 _col(
                     _btn(
-                        f"⬆️ Push({ahead})" if ahead > 0 else "⬆️ Push",
+                        push_label,
                         {"action": "git_push"},
-                        btn_type="primary" if (ahead > 0 and not is_dirty) else "default",
+                        btn_type="primary" if (ahead > 0 and not is_dirty and not is_busy) else "default",
+                        disabled=is_busy,
                     )
                 )
             )
@@ -389,9 +443,9 @@ def build_git_panel_card(
         # 3d. Row 2: Aligned Stash toolbar (only when relevant)
         stash_cols: List[Dict[str, Any]] = []
         if can_write and is_dirty:
-            stash_cols.append(_col(_btn("📦 暂存 Stash", {"action": "git_stash", "op": "push"})))
+            stash_cols.append(_col(_btn("📦 暂存 Stash", {"action": "git_stash", "op": "push"}, disabled=is_busy)))
         if can_write and stash_count > 0:
-            stash_cols.append(_col(_btn(f"📤 弹出 Stash({stash_count})", {"action": "git_stash", "op": "pop"})))
+            stash_cols.append(_col(_btn(f"📤 弹出 Stash({stash_count})", {"action": "git_stash", "op": "pop"}, disabled=is_busy)))
         if stash_cols:
             elements.append(_row(stash_cols, flex_mode="bisect" if len(stash_cols) == 2 else "none"))
 
@@ -400,13 +454,13 @@ def build_git_panel_card(
         if has_conflicts and can_write:
             ai_cols.append(
                 _col(
-                    _btn("🛠️ AI 解决冲突", {"action": "git_ai_resolve_conflict"}, btn_type="danger")
+                    _btn("🛠️ AI 解决冲突", {"action": "git_ai_resolve_conflict"}, btn_type="danger", disabled=is_busy)
                 )
             )
         elif is_dirty and can_write:
             ai_cols.append(
                 _col(
-                    _btn("✨ AI 生成并提交", {"action": "git_ai_commit"}, btn_type="primary")
+                    _btn("✨ AI 生成并提交", {"action": "git_ai_commit"}, btn_type="primary", disabled=is_busy)
                 )
             )
         if is_dirty or has_conflicts:
@@ -429,7 +483,7 @@ def build_git_panel_card(
             elements.append(_row(ai_cols, flex_mode="bisect" if len(ai_cols) == 2 else "none"))
 
         # 3f. Collapsible Manual Commit Drawer (keeps main screen clean)
-        if can_write and is_dirty and not has_conflicts:
+        if can_write and is_dirty and not has_conflicts and not is_busy:
             commit_form = {
                 "tag": "form",
                 "name": "git_commit_form",
@@ -474,7 +528,7 @@ def build_git_panel_card(
             )
 
         # 3g. Collapsible Danger Drawer (admin-only discard with confirmation modal)
-        if is_admin_user and unstaged:
+        if is_admin_user and unstaged and not is_busy:
             discard_btn = _btn(
                 "↩️ 放弃所有未暂存修改 (git checkout -- .)",
                 {"action": "git_discard"},

@@ -171,6 +171,138 @@ class TestGitConsoleAndSynergy(unittest.TestCase):
 
         asyncio.run(_run_cmd())
 
+    def test_git_streaming_progress_bar_and_live_patch(self) -> None:
+        from card_builder import CardBuilder
+        from cards.git_card import format_square_progress_bar
+        from handlers import git_actions
+        from utils import git_manager
+
+        # 1. Verify □■ progress bar formatting & boundary guards
+        self.assertEqual(format_square_progress_bar(0), "□□□□□□□□□□")
+        self.assertEqual(format_square_progress_bar(5), "■□□□□□□□□□")
+        self.assertEqual(format_square_progress_bar(60), "■■■■■■□□□□")
+        self.assertEqual(format_square_progress_bar(99), "■■■■■■■■■□")
+        self.assertEqual(format_square_progress_bar(100), "■■■■■■■■■■")
+
+        # 2. Verify progress line parser & redaction
+        p1 = git_manager.parse_git_progress_line(
+            "Writing objects:  60% (12/20), 1.24 MiB | 820.00 KiB/s", op_type="push"
+        )
+        self.assertEqual(p1["stage"], "上传对象")
+        self.assertEqual(p1["stage_pct"], 60)
+        self.assertGreaterEqual(p1["overall_pct"], 60)
+        self.assertIn("1.24 MiB", p1["detail"])
+
+        p2 = git_manager.parse_git_progress_line(
+            "To https://u:ghp_1234567890abcdef123456@github.com/org/repo.git", op_type="push"
+        )
+        self.assertNotIn("ghp_1234567890abcdef123456", p2["line"])
+        self.assertIn("https://***@github.com", p2["line"])
+
+        # 3. Verify card progress panel & disabled write buttons while busy
+        snap = git_manager.get_git_status_snapshot(self.repo_dir)
+        prog_card = CardBuilder.build_git_panel_card(
+            snap,
+            active_tab="status",
+            can_write=True,
+            is_admin_user=True,
+            progress={
+                "op": "push",
+                "title": "正在执行 git push…",
+                "stage": "上传对象",
+                "percent": 60,
+                "detail": "12/20 · 1.24 MiB | 820 KiB/s",
+                "elapsed": 1.8,
+                "lines": ["Writing objects:  60% (12/20), 1.24 MiB | 820.00 KiB/s"],
+            },
+        )
+        self.assertEqual(prog_card.get("schema"), "2.0")
+        self.assertEqual(prog_card["header"]["template"], "wathet")
+        prog_json = json.dumps(prog_card, ensure_ascii=False)
+        self.assertIn("■■■■■■□□□□", prog_json)
+        self.assertIn("⏳ Push 中…", prog_json)
+        self.assertIn('"disabled": true', prog_json)
+
+        # Completed card includes collapsible execution log drawer
+        done_card = CardBuilder.build_git_panel_card(
+            snap,
+            active_tab="status",
+            can_write=True,
+            notice="Push 成功（耗时 1.2s）",
+            notice_level="success",
+            op_log="Writing objects: 100% (3/3), done.",
+        )
+        done_json = json.dumps(done_card, ensure_ascii=False)
+        self.assertIn("本次执行日志", done_json)
+        self.assertIn("Writing objects: 100%", done_json)
+
+        # 4. End-to-end streaming push & pull against a real local bare remote repo
+        bare_dir = os.path.join(self.tmp.name, "remote.git")
+        subprocess.run(["git", "init", "--bare", bare_dir], check=True, capture_output=True)
+        subprocess.run(["git", "remote", "add", "origin", bare_dir], cwd=self.repo_dir, check=True, capture_output=True)
+        subprocess.run(["git", "push", "-u", "origin", "main"], cwd=self.repo_dir, check=True, capture_output=True)
+
+        # Add a new commit and stream push + pull
+        with open(os.path.join(self.repo_dir, "stream.txt"), "w", encoding="utf-8") as f:
+            f.write("stream content\n")
+        subprocess.run(["git", "add", "-A"], cwd=self.repo_dir, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "commit", "-m", "feat: stream test"],
+            cwd=self.repo_dir,
+            env=self.git_env,
+            check=True,
+            capture_output=True,
+        )
+
+        async def _run_stream():
+            events = []
+            ok_p, msg_p, log_p = await git_manager.git_push_streaming(
+                self.repo_dir, on_progress=lambda ev: events.append(ev)
+            )
+            self.assertTrue(ok_p, msg_p)
+            self.assertGreaterEqual(len(events), 2)
+            self.assertEqual(events[-1]["percent"], 100)
+            self.assertTrue(bool(log_p))
+
+            ok_pl, msg_pl, has_conf, _ = await git_manager.git_pull_streaming(self.repo_dir)
+            self.assertTrue(ok_pl, msg_pl)
+            self.assertFalse(has_conf)
+
+            # Verify streaming coordinator PATCHes final card & enforces concurrent busy lock
+            patched = []
+
+            async def _slow_push(ws, on_progress=None, timeout=120.0):
+                if on_progress:
+                    on_progress({"op": "push", "stage": "上传对象", "percent": 50, "detail": "5/10", "elapsed": 0.2, "lines": ["Writing objects: 50%"]})
+                await asyncio.sleep(0.25)
+                if on_progress:
+                    on_progress({"op": "push", "stage": "已完成", "percent": 100, "detail": "", "elapsed": 0.4, "lines": ["Writing objects: 100%"]})
+                return True, "Push 成功：main -> main", "Writing objects: 100%"
+
+            with patch("handlers.git_actions._resolve_chat_workspace", new=AsyncMock(return_value=self.repo_dir)), \
+                 patch("handlers.git_actions.is_admin", return_value=True), \
+                 patch("handlers.git_actions.git_push_streaming", side_effect=_slow_push), \
+                 patch("handlers.git_actions.patch_interactive_card_sdk", side_effect=lambda mid, c: patched.append(c)):
+                kind, initial_card = await git_actions._run_streaming_git_op_coroutine(
+                    "oc_stream", "om_stream", "push", "正在执行 git push…", wait_grace_sec=0.05
+                )
+                self.assertEqual(kind, "running")
+                self.assertIn("■", json.dumps(initial_card, ensure_ascii=False))
+
+                # Second concurrent push on same repo must return busy immediately
+                kind2, busy_op = await git_actions._run_streaming_git_op_coroutine(
+                    "oc_stream", "om_stream", "push", "正在执行 git push…", wait_grace_sec=0.05
+                )
+                self.assertEqual(kind2, "busy")
+                self.assertEqual(busy_op, "push")
+
+                # Wait for background worker to finish and deliver final completion PATCH
+                await asyncio.sleep(0.65)
+                self.assertGreaterEqual(len(patched), 1)
+                self.assertIn("Push 成功", json.dumps(patched[-1], ensure_ascii=False))
+
+        asyncio.run(_run_stream())
+
 
 if __name__ == "__main__":
     unittest.main()

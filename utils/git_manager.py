@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 import re
 import subprocess
-from typing import Any, Dict, List, Optional, Tuple
+import time
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, Union
 
 _SECRET_URL_RE = re.compile(r"(https?://)([^/\s:@]+:[^/\s@]+|[^/\s@]+)@", re.IGNORECASE)
 _SECRET_TOKEN_RE = re.compile(
@@ -321,3 +323,313 @@ def git_discard_unstaged(workspace_dir: str) -> Tuple[bool, str]:
     if rc == 0:
         return True, "已放弃工作区未暂存的已跟踪文件改动"
     return False, f"恢复失败：{(out + ' ' + err).strip()[:200]}"
+
+
+# ---------------------------------------------------------------------------
+# Streaming `--progress` runner & real-time progress parser (for Pull / Push)
+# ---------------------------------------------------------------------------
+
+_PROGRESS_PCT_RE = re.compile(
+    r"^(?:remote:\s*)?(Enumerating objects|Counting objects|Compressing objects|Writing objects|Receiving objects|Resolving deltas|Unpacking objects|Updating files|Checking out files)\s*:\s*(?:(\d{1,3})%\s*)?(.*)$",
+    re.IGNORECASE,
+)
+
+_STAGE_LABELS: Dict[str, str] = {
+    "enumerating objects": "枚举对象",
+    "counting objects": "统计对象",
+    "compressing objects": "压缩对象",
+    "writing objects": "上传对象",
+    "receiving objects": "拉取对象",
+    "resolving deltas": "解析差异",
+    "unpacking objects": "解包对象",
+    "updating files": "更新文件",
+    "checking out files": "检出文件",
+}
+
+# Monotonic overall progress bands (start_pct, end_pct) per stage
+_PUSH_STAGE_BANDS: Dict[str, Tuple[int, int]] = {
+    "enumerating objects": (8, 15),
+    "counting objects": (15, 25),
+    "compressing objects": (25, 42),
+    "writing objects": (42, 85),
+    "resolving deltas": (85, 95),
+}
+
+_PULL_STAGE_BANDS: Dict[str, Tuple[int, int]] = {
+    "enumerating objects": (8, 14),
+    "counting objects": (14, 20),
+    "compressing objects": (20, 28),
+    "receiving objects": (28, 76),
+    "unpacking objects": (76, 86),
+    "resolving deltas": (86, 93),
+    "updating files": (93, 98),
+    "checking out files": (93, 98),
+}
+
+
+def parse_git_progress_line(raw_line: str, *, op_type: str = "pull") -> Dict[str, Any]:
+    """Parse a single redacted git `--progress` line into structured stage/percent/detail."""
+    line = redact_git_output(raw_line or "").strip()
+    if not line:
+        return {}
+
+    low = line.lower()
+    m = _PROGRESS_PCT_RE.match(line)
+    if m:
+        stage_key = m.group(1).strip().lower()
+        pct_raw = m.group(2)
+        tail = (m.group(3) or "").strip()
+        is_done = "done." in tail.lower()
+        stage_pct: Optional[int] = int(pct_raw) if pct_raw is not None else (100 if is_done else None)
+        if stage_pct is not None:
+            stage_pct = max(0, min(100, stage_pct))
+
+        bands = _PUSH_STAGE_BANDS if op_type == "push" else _PULL_STAGE_BANDS
+        lo, hi = bands.get(stage_key, (15, 90))
+        if stage_pct is not None:
+            overall = lo + int(round((hi - lo) * (stage_pct / 100.0)))
+        else:
+            overall = lo
+
+        # Strip trailing ", done." for concise detail display
+        clean_detail = re.sub(r",?\s*done\.?$", "", tail, flags=re.IGNORECASE).strip(" ,")
+        return {
+            "stage": _STAGE_LABELS.get(stage_key, m.group(1).strip()),
+            "stage_pct": stage_pct,
+            "overall_pct": overall,
+            "detail": clean_detail[:72],
+            "line": line,
+        }
+
+    if "already up to date" in low or "everything up-to-date" in low:
+        return {"stage": "已是最新", "stage_pct": 100, "overall_pct": 100, "detail": "", "line": line}
+    if low.startswith(("from ", "to ")):
+        return {"stage": "同步远端引用", "stage_pct": None, "overall_pct": 94 if op_type == "push" else 20, "detail": "", "line": line}
+    if low.startswith(("updating ", "fast-forward", "merge made by", "auto-merging ")):
+        return {"stage": "合并更新工作区", "stage_pct": None, "overall_pct": 95, "detail": "", "line": line}
+    if "conflict" in low:
+        return {"stage": "检测到合并冲突", "stage_pct": None, "overall_pct": 96, "detail": "", "line": line}
+    return {"line": line}
+
+
+ProgressCallback = Callable[[Dict[str, Any]], Union[None, Awaitable[None]]]
+
+
+async def run_git_streaming(
+    workspace_dir: str,
+    args: List[str],
+    *,
+    op_type: str = "pull",
+    timeout: float = 120.0,
+    on_progress: Optional[ProgressCallback] = None,
+) -> Tuple[int, str, List[str]]:
+    """Run a git command asynchronously while streaming redacted `--progress` updates."""
+    if not workspace_dir or not os.path.isdir(workspace_dir):
+        msg = f"工作区目录不存在: {workspace_dir}"
+        return 1, msg, [msg]
+
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_ASKPASS"] = "echo"
+    env.setdefault("LC_ALL", "C.UTF-8")
+
+    started = time.monotonic()
+    stage = "正在连接远端…"
+    overall_pct = 5
+    stage_pct: Optional[int] = None
+    detail = ""
+    committed_lines: List[str] = []
+    active_line = ""
+
+    async def _emit(force_stage: Optional[str] = None, force_pct: Optional[int] = None) -> None:
+        if not on_progress:
+            return
+        recent = list(committed_lines[-5:])
+        if active_line and (not recent or recent[-1] != active_line):
+            recent = (recent + [active_line])[-5:]
+        payload = {
+            "op": op_type,
+            "stage": force_stage or stage,
+            "stage_pct": stage_pct,
+            "percent": force_pct if force_pct is not None else overall_pct,
+            "detail": detail,
+            "elapsed": round(time.monotonic() - started, 1),
+            "lines": recent,
+        }
+        try:
+            res = on_progress(payload)
+            if inspect.isawaitable(res):
+                await res
+        except Exception:
+            pass
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "git",
+            *args,
+            cwd=workspace_dir,
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+    except FileNotFoundError:
+        msg = "系统未安装 git 命令"
+        return 127, msg, [msg]
+    except Exception as exc:
+        msg = redact_git_output(str(exc))
+        return 1, msg, [msg]
+
+    await _emit()
+
+    buf = ""
+    timed_out = False
+
+    def _consume_line(raw: str, is_cr: bool) -> bool:
+        nonlocal stage, overall_pct, stage_pct, detail, active_line
+        cleaned = redact_git_output(raw).strip()
+        if not cleaned:
+            return False
+        parsed = parse_git_progress_line(cleaned, op_type=op_type)
+        if parsed.get("stage"):
+            stage = str(parsed["stage"])
+        if parsed.get("stage_pct") is not None:
+            stage_pct = int(parsed["stage_pct"])
+        if parsed.get("overall_pct") is not None:
+            overall_pct = max(overall_pct, min(99, int(parsed["overall_pct"])))
+        if "detail" in parsed and parsed.get("stage"):
+            detail = str(parsed.get("detail") or "")
+
+        if is_cr:
+            active_line = cleaned
+        else:
+            active_line = ""
+            if not committed_lines or committed_lines[-1] != cleaned:
+                committed_lines.append(cleaned)
+                if len(committed_lines) > 80:
+                    del committed_lines[:-80]
+        return True
+
+    assert proc.stdout is not None
+    while True:
+        remaining = timeout - (time.monotonic() - started)
+        if remaining <= 0:
+            timed_out = True
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=3.0)
+            except Exception:
+                pass
+            break
+
+        try:
+            chunk = await asyncio.wait_for(proc.stdout.read(512), timeout=min(0.45, remaining))
+        except asyncio.TimeoutError:
+            # Periodic heartbeat so elapsed time updates smoothly even while waiting on network
+            await _emit()
+            continue
+
+        if not chunk:
+            break
+
+        buf += chunk.decode("utf-8", errors="replace")
+        changed = False
+        while True:
+            idx_r = buf.find("\r")
+            idx_n = buf.find("\n")
+            if idx_r == -1 and idx_n == -1:
+                break
+            if idx_r != -1 and (idx_n == -1 or idx_r < idx_n):
+                seg = buf[:idx_r]
+                # Treat CRLF as newline rather than carriage-return overwrite
+                if idx_r + 1 < len(buf) and buf[idx_r + 1] == "\n":
+                    buf = buf[idx_r + 2 :]
+                    changed = _consume_line(seg, is_cr=False) or changed
+                else:
+                    buf = buf[idx_r + 1 :]
+                    changed = _consume_line(seg, is_cr=True) or changed
+            else:
+                seg = buf[:idx_n]
+                buf = buf[idx_n + 1 :]
+                changed = _consume_line(seg, is_cr=False) or changed
+
+        if changed:
+            await _emit()
+
+    if buf.strip():
+        _consume_line(buf, is_cr=False)
+    if active_line and (not committed_lines or committed_lines[-1] != active_line):
+        committed_lines.append(active_line)
+        active_line = ""
+
+    if timed_out:
+        msg = f"git {' '.join(args[:2])} 执行超时（>{int(timeout)}s）"
+        committed_lines.append(msg)
+        await _emit(force_stage="执行超时")
+        return 124, "\n".join(committed_lines), committed_lines
+
+    rc = await proc.wait()
+    if rc == 0:
+        overall_pct = 100
+        await _emit(force_stage="已完成", force_pct=100)
+    else:
+        await _emit(force_stage="执行失败")
+
+    return rc, "\n".join(committed_lines), committed_lines
+
+
+async def git_pull_streaming(
+    workspace_dir: str,
+    *,
+    on_progress: Optional[ProgressCallback] = None,
+    timeout: float = 120.0,
+) -> Tuple[bool, str, bool, str]:
+    """Run `git pull --progress` with real-time progress callbacks.
+    Returns (ok, summary_message, has_conflicts, full_redacted_log).
+    """
+    rc, full_log, lines = await run_git_streaming(
+        workspace_dir,
+        ["pull", "--progress"],
+        op_type="pull",
+        timeout=timeout,
+        on_progress=on_progress,
+    )
+    snap = await asyncio.to_thread(get_git_status_snapshot, workspace_dir)
+    has_conflicts = bool(snap.get("conflicts")) or ("CONFLICT" in full_log)
+    if rc == 0:
+        summary = lines[-1] if lines else "Already up to date."
+        return True, f"Pull 成功：{summary[:180]}", False, full_log
+    if has_conflicts:
+        return (
+            False,
+            f"Pull 发生合并冲突（{len(snap.get('conflicts', []))} 个文件），可点击「🛠️ AI 解决冲突」处理。",
+            True,
+            full_log,
+        )
+    err_tail = lines[-1] if lines else f"exit={rc}"
+    return False, f"Pull 失败：{err_tail[:220]}", False, full_log
+
+
+async def git_push_streaming(
+    workspace_dir: str,
+    *,
+    on_progress: Optional[ProgressCallback] = None,
+    timeout: float = 120.0,
+) -> Tuple[bool, str, str]:
+    """Run safe `git push --progress` (never force) with real-time progress callbacks.
+    Returns (ok, summary_message, full_redacted_log).
+    """
+    rc, full_log, lines = await run_git_streaming(
+        workspace_dir,
+        ["push", "--progress"],
+        op_type="push",
+        timeout=timeout,
+        on_progress=on_progress,
+    )
+    if rc == 0:
+        summary = lines[-1] if lines else "推送成功"
+        return True, f"Push 成功：{summary[:180]}", full_log
+    err_tail = lines[-1] if lines else f"exit={rc}"
+    return False, f"Push 失败：{err_tail[:220]}", full_log
