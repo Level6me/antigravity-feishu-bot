@@ -2231,6 +2231,106 @@ async def handle_slash_command(user_text, message_id, chat_id, session_data, run
         await asyncio.get_running_loop().run_in_executor(None, lambda: send_reply_sdk(message_id, msg))
         return True, user_text
 
+    elif first_word.lower() == "/git":
+        if not (is_admin(chat_id) or has_scope(chat_id, SCOPE_PROJECT)):
+            await asyncio.get_running_loop().run_in_executor(
+                None, lambda: send_reply_sdk(message_id, "🔒 权限不足：当前会话无 Git 工作区查看权限 (`SCOPE_PROJECT`)。")
+            )
+            return True, user_text
+
+        from handlers.git_actions import render_git_card
+        from utils.git_manager import (
+            git_checkout_branch,
+            git_commit_all,
+            git_pull,
+            git_push,
+            git_stash_op,
+        )
+
+        proj = str(session_data.get("project") or "").strip()
+        import config as _cfg
+        ws_dir = proj if (proj and proj not in ("默认", "Default") and os.path.isdir(proj)) else _cfg.BASE_DIR
+        raw_arg = user_text[len(first_word):].strip()
+        parts = raw_arg.split(None, 1) if raw_arg else []
+        sub = parts[0].lower() if parts else ""
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        can_write = bool(is_admin(chat_id) or has_scope(chat_id, SCOPE_SHELL))
+
+        if sub == "help":
+            help_txt = (
+                "🌿 **Git 交互控制台与快捷指令**\n\n"
+                "• `/git` 或 `/git status` — 打开 Git 交互控制台（支持一键 Pull/Push、内联提交表单与 AI 协同）\n"
+                "• `/git diff` — 打开控制台并直接展开当前变更 Diff\n"
+                "• `/git branch`（或 `/git branches`）— 打开分支管理视图\n"
+                "• `/git log` — 打开分页提交历史视图\n"
+                "• `/git pull` / `/git push` — 直接拉取或推送当前分支（需写权限）\n"
+                "• `/git commit <提交说明>` — 暂存全部变更并提交（需写权限）\n"
+                "• `/git checkout <分支名>` — 切换本地分支（需写权限）\n"
+                "• `/git stash [push|pop]` — 暂存或弹出工作区改动（需写权限）"
+            )
+            await asyncio.get_running_loop().run_in_executor(
+                None, lambda: send_reply_sdk(message_id, help_txt)
+            )
+            return True, user_text
+
+        tab = "status"
+        show_diff = False
+        notice = ""
+        notice_level = "info"
+
+        if sub in ("branch", "branches"):
+            tab = "branches"
+        elif sub in ("log", "commits", "history"):
+            tab = "log"
+        elif sub == "diff":
+            tab = "status"
+            show_diff = True
+        elif sub in ("pull", "push", "commit", "checkout", "stash"):
+            if not can_write:
+                await asyncio.get_running_loop().run_in_executor(
+                    None, lambda: send_reply_sdk(message_id, f"🔒 `/git {sub}` 写操作仅管理员或具备 `SCOPE_SHELL` 权限的会话可用。")
+                )
+                return True, user_text
+            if sub == "pull":
+                ok, msg, has_conf = await asyncio.to_thread(git_pull, ws_dir)
+                notice, notice_level = msg, ("success" if ok else ("warning" if has_conf else "error"))
+            elif sub == "push":
+                ok, msg = await asyncio.to_thread(git_push, ws_dir)
+                notice, notice_level = msg, ("success" if ok else "error")
+            elif sub == "commit":
+                if not rest:
+                    await asyncio.get_running_loop().run_in_executor(
+                        None, lambda: send_reply_sdk(message_id, "❌ 请提供提交说明，例如：`/git commit feat: add feature`，或直接发 `/git` 在卡片中点击「✨ AI 生成 Commit 并提交」。")
+                    )
+                    return True, user_text
+                ok, msg = await asyncio.to_thread(git_commit_all, ws_dir, rest, False)
+                notice, notice_level = msg, ("success" if ok else "error")
+            elif sub == "checkout":
+                if not rest:
+                    tab = "branches"
+                else:
+                    ok, msg = await asyncio.to_thread(git_checkout_branch, ws_dir, rest, False)
+                    tab = "branches"
+                    notice, notice_level = msg, ("success" if ok else "error")
+            elif sub == "stash":
+                op = "pop" if rest.lower() == "pop" else "push"
+                ok, msg = await asyncio.to_thread(git_stash_op, ws_dir, op)
+                notice, notice_level = msg, ("success" if ok else "error")
+
+        card = await render_git_card(
+            chat_id,
+            active_tab=tab,
+            page=1,
+            show_diff=show_diff,
+            notice=notice,
+            notice_level=notice_level,
+            workspace_dir=ws_dir,
+        )
+        await asyncio.get_running_loop().run_in_executor(
+            None, lambda: send_interactive_card_sdk(message_id, card)
+        )
+        return True, user_text
+
     # Dispatch command to plugin manager
     from plugin_manager import plugin_manager
     plugin_handled, p_res = await plugin_manager.dispatch_command(user_text, message_id, chat_id, session_data)

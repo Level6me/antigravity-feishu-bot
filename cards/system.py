@@ -232,7 +232,7 @@ _HELP_STATIC_COMMANDS = {
     "/pluginreload", "/mcp", "/agyplugin", "/skills", "/skill", "/stop", "/s1", "/sys1", "/system1",
     "/ping", "/update", "/help", "/user", "/auth", "/transport", "/perm", "/perms",
     "/job", "/desktop", "/launch", "/startdesktop", "/pull", "/pull-desktop",
-    "/screen", "/clip", "/focus", "/awake", "/macnotify", "/machealth",
+    "/screen", "/clip", "/focus", "/awake", "/macnotify", "/machealth", "/git",
 }
 
 
@@ -317,6 +317,7 @@ def build_help_card(is_admin_user: bool = False, plugins=None, active_tab: str =
                 "content": (
                     "📁 **项目与工作区工程：**\n"
                     "• `/project` : 弹出项目管理器（支持内联新建/克隆项目、设根目录、置顶切换与翻页）\n"
+                    "• `/git [status|log|diff|branch|pull|push|commit <说明>|stash]` : 弹出 Git 交互控制台（含分支/日志/提交表单与 AI 写提交、审变更、解冲突）\n"
                     "• `/adddir [add|remove|clear|路径]` : 挂载/管理额外工作区目录（多仓库协同 `--add-dir`）\n"
                     f"• `/mode [auto|accept-edits|plan]` : 切换{'后台 ACP' if desktop_mode else 'CLI'} 执行模式（支持 ACP 原地热切换）\n"
                     "• `/note` : 记事本看板（支持内联添加、原卡展开详情、删除与清空）\n"

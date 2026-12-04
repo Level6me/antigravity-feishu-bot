@@ -20,7 +20,7 @@ DEFAULT_SYSTEM_COMMANDS = [
     "/newproj_resolve", "/cron", "/schedule", "/plugin", "/plugins", "/pluginreload",
     "/user", "/brain", "/auth", "/s1", "/sys1", "/system1", "/perm", "/perms",
     "/mode", "/adddir", "/add-dir", "/steer", "/transport", "/mcp", "/agyplugin", "/skills", "/skill",
-    "/desktop", "/pull", "/pull-desktop",
+    "/desktop", "/pull", "/pull-desktop", "/git",
 ]
 
 

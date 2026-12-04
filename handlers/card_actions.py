@@ -28,6 +28,7 @@ from handlers.mcp_actions import handle_mcp_card_action
 from handlers.agy_plugin_actions import handle_agy_plugin_card_action
 from handlers.skill_actions import handle_skill_card_action
 from handlers.desktop_actions import handle_desktop_card_action
+from handlers.git_actions import handle_git_card_action
 from utils.auth import SCOPE_PROJECT, get_role, has_scope, is_admin
 
 # Compatibility aliases for extracted body
@@ -2394,6 +2395,17 @@ def _do_p2_card_action_trigger_impl(data: P2CardActionTrigger) -> P2CardActionTr
     desktop_resp = handle_desktop_card_action(action_value, chat_id, card_message_id, form_value=form_value)
     if desktop_resp is not None:
         return desktop_resp
+
+    # Interactive Git workspace console & AI synergy actions (/git)
+    git_resp = handle_git_card_action(
+        action_value,
+        chat_id,
+        card_message_id,
+        form_value=form_value,
+        operator_open_id=operator_open_id or "",
+    )
+    if git_resp is not None:
+        return git_resp
 
     # Admin auth-management actions must run BEFORE plugin broadcast
     auth_resp = handle_auth_card_action(action_value, chat_id, card_message_id)
