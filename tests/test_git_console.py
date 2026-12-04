@@ -95,17 +95,49 @@ class TestGitConsoleAndSynergy(unittest.TestCase):
 
         snap = git_manager.get_git_status_snapshot(self.repo_dir)
         card = CardBuilder.build_git_panel_card(snap, active_tab="status", can_write=True, is_admin_user=True)
+        self.assertEqual(card.get("schema"), "2.0")
         self.assertTrue(card["config"]["update_multi"])
+        body_els = card["body"]["elements"]
+        self.assertTrue(any(el.get("tag") == "collapsible_panel" for el in body_els))
         card_json = json.dumps(card, ensure_ascii=False)
         self.assertIn("git_ai_commit", card_json)
         self.assertIn("git_ai_review", card_json)
         self.assertIn("git_commit_submit", card_json)
+        self.assertIn('"_card_schema": "2.0"', card_json)
 
         # Conflict snapshot renders AI conflict resolution button
         snap_conf = dict(snap)
         snap_conf["conflicts"] = ["README.md"]
         card_conf = CardBuilder.build_git_panel_card(snap_conf, active_tab="status", can_write=True, is_admin_user=True)
+        self.assertEqual(card_conf.get("schema"), "2.0")
         self.assertIn("git_ai_resolve_conflict", json.dumps(card_conf, ensure_ascii=False))
+
+        # Branches & log tabs render Card 2.0 with full-width expanded commit detail
+        branches = git_manager.list_git_branches(self.repo_dir)
+        card_br = CardBuilder.build_git_panel_card(
+            snap, active_tab="branches", branches=branches, can_write=True, is_admin_user=True
+        )
+        self.assertEqual(card_br.get("schema"), "2.0")
+        self.assertIn("git_create_branch_submit", json.dumps(card_br, ensure_ascii=False))
+
+        commits = git_manager.list_git_commits(self.repo_dir, limit=10)
+        sh0 = commits[0]["short_hash"]
+        card_log = CardBuilder.build_git_panel_card(
+            snap,
+            active_tab="log",
+            commits=commits,
+            expanded_commit=sh0,
+            commit_detail_text="README.md | 1 +",
+            can_write=True,
+        )
+        self.assertEqual(card_log.get("schema"), "2.0")
+        # Expanded commit detail must be a full-width top-level markdown block (not nested inside column_set)
+        self.assertTrue(
+            any(
+                el.get("tag") == "markdown" and "README.md | 1 +" in str(el.get("content", ""))
+                for el in card_log["body"]["elements"]
+            )
+        )
 
         # Test `/git` slash command sends interactive card
         sent_cards = []

@@ -1,20 +1,146 @@
-"""Interactive Feishu card builder for `/git` workspace console + AI synergy."""
+"""Interactive Feishu Card 2.0 builder for `/git` workspace console + AI synergy."""
 from __future__ import annotations
 
 import math
 from typing import Any, Dict, List, Optional
 
-from cards.common import create_footer, sanitize_feishu_markdown
+from cards.common import (
+    as_card_v2,
+    build_collapsible_panel,
+    create_footer,
+    sanitize_feishu_markdown,
+)
 
-_BRANCH_PAGE_SIZE = 8
-_LOG_PAGE_SIZE = 8
+_BRANCH_PAGE_SIZE = 5
+_LOG_PAGE_SIZE = 5
+_INLINE_FILE_LIMIT = 6
 
 
-def _truncate(text: str, limit: int = 80) -> str:
+def _truncate(text: str, limit: int = 64) -> str:
     s = str(text or "").strip().replace("\n", " ")
     return s if len(s) <= limit else s[: limit - 1] + "…"
 
 
+def _btn(
+    label: str,
+    value: Dict[str, Any],
+    *,
+    btn_type: str = "default",
+    size: str = "small",
+    width: str = "fill",
+    confirm: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    b: Dict[str, Any] = {
+        "tag": "button",
+        "text": {"tag": "plain_text", "content": label},
+        "type": btn_type,
+        "size": size,
+        "width": width,
+        "value": value,
+    }
+    if confirm:
+        b["confirm"] = confirm
+    return b
+
+
+def _row(
+    columns: List[Dict[str, Any]],
+    *,
+    flex_mode: str = "none",
+    spacing: str = "small",
+) -> Dict[str, Any]:
+    return {
+        "tag": "column_set",
+        "flex_mode": flex_mode,
+        "horizontal_spacing": spacing,
+        "columns": columns,
+    }
+
+
+def _col(
+    element: Dict[str, Any],
+    *,
+    weight: int = 1,
+    auto: bool = False,
+    vertical_align: str = "top",
+) -> Dict[str, Any]:
+    if auto:
+        return {
+            "tag": "column",
+            "width": "auto",
+            "vertical_align": vertical_align,
+            "elements": [element],
+        }
+    return {
+        "tag": "column",
+        "width": "weighted",
+        "weight": weight,
+        "vertical_align": vertical_align,
+        "elements": [element],
+    }
+
+
+def _build_pager_row(tab: str, cur_page: int, total_pages: int) -> Dict[str, Any]:
+    cols: List[Dict[str, Any]] = []
+    if cur_page > 1:
+        cols.append(
+            _col(
+                _btn(
+                    "⬅️ 上一页",
+                    {"action": "git_page", "tab": tab, "page": cur_page - 1},
+                )
+            )
+        )
+    cols.append(
+        _col(
+            _btn(
+                f"第 {cur_page} / {total_pages} 页",
+                {"action": "git_refresh", "tab": tab, "page": cur_page},
+            )
+        )
+    )
+    if cur_page < total_pages:
+        cols.append(
+            _col(
+                _btn(
+                    "➡️ 下一页",
+                    {"action": "git_page", "tab": tab, "page": cur_page + 1},
+                )
+            )
+        )
+    return _row(cols, flex_mode="trisect" if len(cols) == 3 else "bisect")
+
+
+def _format_file_groups(
+    staged: List[Any],
+    unstaged: List[Any],
+    untracked: List[Any],
+    *,
+    max_per_group: int = 8,
+) -> str:
+    lines: List[str] = []
+    if staged:
+        lines.append(f"🟢 **已暂存 ({len(staged)})**")
+        for st_c, fp in staged[:max_per_group]:
+            lines.append(f"• `{st_c}` `{_truncate(fp, 56)}`")
+        if len(staged) > max_per_group:
+            lines.append(f"• *…其余 {len(staged) - max_per_group} 个文件*")
+    if unstaged:
+        lines.append(f"🟠 **已修改 ({len(unstaged)})**")
+        for st_c, fp in unstaged[:max_per_group]:
+            lines.append(f"• `{st_c}` `{_truncate(fp, 56)}`")
+        if len(unstaged) > max_per_group:
+            lines.append(f"• *…其余 {len(unstaged) - max_per_group} 个文件*")
+    if untracked:
+        lines.append(f"⚪ **未跟踪 ({len(untracked)})**")
+        for fp in untracked[:max_per_group]:
+            lines.append(f"• `?` `{_truncate(fp, 56)}`")
+        if len(untracked) > max_per_group:
+            lines.append(f"• *…其余 {len(untracked) - max_per_group} 个文件*")
+    return sanitize_feishu_markdown("\n".join(lines))
+
+
+@as_card_v2
 def build_git_panel_card(
     snapshot: Dict[str, Any],
     *,
@@ -31,7 +157,7 @@ def build_git_panel_card(
     can_write: bool = False,
     is_admin_user: bool = False,
 ) -> Dict[str, Any]:
-    """Build the `/git` multi-tab interactive console card with AI synergy controls."""
+    """Build the `/git` multi-tab interactive Card 2.0 console with AI synergy controls."""
     tab = active_tab if active_tab in ("status", "branches", "log") else "status"
     is_repo = bool(snapshot.get("is_repo"))
     repo_name = str(snapshot.get("repo_name") or "Workspace")
@@ -49,7 +175,9 @@ def build_git_panel_card(
     head_subject = str(snapshot.get("head_subject") or "")
 
     has_conflicts = len(conflicts) > 0
-    is_dirty = bool(staged or unstaged or untracked or conflicts)
+    non_conflict_cnt = len(staged) + len(unstaged) + len(untracked)
+    total_dirty = len(conflicts) + non_conflict_cnt
+    is_dirty = total_dirty > 0
 
     if not is_repo:
         header_tpl = "grey"
@@ -57,14 +185,18 @@ def build_git_panel_card(
         header_tpl = "red"
     elif is_dirty:
         header_tpl = "orange"
+    elif ahead > 0 or behind > 0:
+        header_tpl = "blue"
     else:
         header_tpl = "green"
 
     elements: List[Dict[str, Any]] = []
 
+    # 0. Optional feedback banner
     if notice:
-        n_icon = {"success": "✅", "error": "❌", "warning": "⚠️"}.get(notice_level, "💡")
+        n_icon = {"success": "✅", "error": "❌", "warning": "⚠️"}.get(notice_level, "ℹ️")
         elements.append({"tag": "markdown", "content": f"{n_icon} {sanitize_feishu_markdown(notice)}"})
+        elements.append({"tag": "hr"})
 
     if not is_repo:
         err_txt = str(snapshot.get("error") or "当前活跃工作区不是 Git 仓库")
@@ -73,175 +205,232 @@ def build_git_panel_card(
             "content": (
                 f"📂 **当前工作区**：`{workspace_dir}`\n"
                 f"⚠️ {sanitize_feishu_markdown(err_txt)}\n\n"
-                "提示：可使用 `/project` 切换到 Git 仓库目录后再执行 `/git`。"
+                "<font color='grey'>提示：可使用 `/project` 切换到 Git 仓库目录后再执行 `/git`。</font>"
             ),
         })
         elements.append(create_footer())
         return {
             "config": {"wide_screen_mode": True, "update_multi": True},
-            "header": {"template": header_tpl, "title": {"tag": "plain_text", "content": f"🌿 Git 控制台 · {repo_name}"}},
+            "header": {
+                "template": header_tpl,
+                "title": {"tag": "plain_text", "content": f"🌿 Git 控制台 · {repo_name}"},
+            },
             "elements": elements,
         }
 
-    # Top overview bar
-    sync_badges = []
-    if upstream:
-        sync_badges.append(f"远端 `{upstream}` (↑{ahead} / ↓{behind})")
+    # 1. Compact two-column repository overview
+    sync_line = f"{upstream} · ↑{ahead} ↓{behind}" if upstream else "未关联上游分支"
+    if has_conflicts:
+        state_title = f"🚨 **{len(conflicts)} 个合并冲突**"
+    elif is_dirty:
+        state_title = f"🟡 **{total_dirty} 处变更**"
     else:
-        sync_badges.append("未关联上游分支")
-    if stash_count > 0:
-        sync_badges.append(f"📦 Stash: {stash_count}")
-    status_badge = (
-        f"🚨 **存在 {len(conflicts)} 个合并冲突**"
-        if has_conflicts
-        else (f"🟡 **工作区有变更**（暂存 {len(staged)} · 修改 {len(unstaged)} · 未跟踪 {len(untracked)}）" if is_dirty else "🟢 **工作区干净**")
-    )
-    head_line = f"`{head_hash}` {_truncate(head_subject, 64)}" if head_hash else "（暂无提交）"
-    elements.append({
-        "tag": "markdown",
-        "content": (
-            f"📂 **仓库**：`{repo_name}` · 🌿 **分支**：`{branch}` · {' · '.join(sync_badges)}\n"
-            f"🏷️ **HEAD**：{sanitize_feishu_markdown(head_line)}\n"
-            f"📌 **状态**：{status_badge}"
-        ),
-    })
+        state_title = "🟢 **工作区干净**"
 
-    # Top tab bar
-    tab_actions = [
-        {
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": "📊 状态与提交"},
-            "type": "primary" if tab == "status" else "default",
-            "value": {"action": "git_tab", "tab": "status", "page": 1},
-        },
-        {
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": "🌿 分支管理"},
-            "type": "primary" if tab == "branches" else "default",
-            "value": {"action": "git_tab", "tab": "branches", "page": 1},
-        },
-        {
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": "📜 提交历史"},
-            "type": "primary" if tab == "log" else "default",
-            "value": {"action": "git_tab", "tab": "log", "page": 1},
-        },
-        {
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": "🔄 刷新"},
-            "type": "default",
-            "value": {"action": "git_refresh", "tab": tab, "page": page},
-        },
-    ]
-    elements.append({"tag": "action", "layout": "flow", "actions": tab_actions})
+    stat_parts: List[str] = []
+    if is_dirty:
+        stat_parts.append(f"暂存 {len(staged)} · 修改 {len(unstaged)} · 新增 {len(untracked)}")
+    else:
+        stat_parts.append("无未提交改动")
+    if stash_count > 0:
+        stat_parts.append(f"Stash {stash_count}")
+
+    elements.append(
+        _row(
+            [
+                _col(
+                    {
+                        "tag": "markdown",
+                        "content": f"🌿 **`{_truncate(branch, 28)}`**\n<font color='grey'>{sanitize_feishu_markdown(sync_line)}</font>",
+                    }
+                ),
+                _col(
+                    {
+                        "tag": "markdown",
+                        "content": f"{state_title}\n<font color='grey'>{' · '.join(stat_parts)}</font>",
+                    }
+                ),
+            ],
+            flex_mode="bisect",
+        )
+    )
+
+    if head_hash:
+        elements.append({
+            "tag": "markdown",
+            "text_size": "notation",
+            "content": f"<font color='grey'>🏷️ HEAD `{head_hash}` · {sanitize_feishu_markdown(_truncate(head_subject, 52))}</font>",
+        })
+
+    # 2. Single-row compact navigation bar (never wraps)
+    status_tab_label = f"状态({total_dirty})" if is_dirty else "状态"
+    elements.append(
+        _row(
+            [
+                _col(
+                    _btn(
+                        status_tab_label,
+                        {"action": "git_tab", "tab": "status", "page": 1},
+                        btn_type="primary" if tab == "status" else "default",
+                    ),
+                    weight=3,
+                ),
+                _col(
+                    _btn(
+                        "分支",
+                        {"action": "git_tab", "tab": "branches", "page": 1},
+                        btn_type="primary" if tab == "branches" else "default",
+                    ),
+                    weight=2,
+                ),
+                _col(
+                    _btn(
+                        "提交",
+                        {"action": "git_tab", "tab": "log", "page": 1},
+                        btn_type="primary" if tab == "log" else "default",
+                    ),
+                    weight=2,
+                ),
+                _col(
+                    _btn(
+                        "🔄",
+                        {"action": "git_refresh", "tab": tab, "page": page},
+                        width="default",
+                    ),
+                    auto=True,
+                ),
+            ]
+        )
+    )
     elements.append({"tag": "hr"})
 
+    # 3. Tab content
     if tab == "status":
-        # File changes summary
-        change_lines: List[str] = []
-        if conflicts:
-            change_lines.append("🚨 **冲突文件**：")
+        # 3a. Changed files overview
+        if has_conflicts:
+            c_lines = [f"🚨 **合并冲突 ({len(conflicts)})**"]
             for fp in conflicts[:8]:
-                change_lines.append(f"  • `{fp}`")
-        if staged:
-            change_lines.append(f"🟢 **已暂存 ({len(staged)})**：")
-            for st_c, fp in staged[:8]:
-                change_lines.append(f"  • `[{st_c}]` `{fp}`")
-            if len(staged) > 8:
-                change_lines.append(f"  • *…其余 {len(staged) - 8} 个文件*")
-        if unstaged:
-            change_lines.append(f"🟠 **未暂存修改 ({len(unstaged)})**：")
-            for st_c, fp in unstaged[:8]:
-                change_lines.append(f"  • `[{st_c}]` `{fp}`")
-            if len(unstaged) > 8:
-                change_lines.append(f"  • *…其余 {len(unstaged) - 8} 个文件*")
-        if untracked:
-            change_lines.append(f"⚪ **未跟踪文件 ({len(untracked)})**：")
-            for fp in untracked[:6]:
-                change_lines.append(f"  • `{fp}`")
-            if len(untracked) > 6:
-                change_lines.append(f"  • *…其余 {len(untracked) - 6} 个文件*")
+                c_lines.append(f"• `{_truncate(fp, 56)}`")
+            if len(conflicts) > 8:
+                c_lines.append(f"• *…其余 {len(conflicts) - 8} 个冲突文件*")
+            elements.append({"tag": "markdown", "content": sanitize_feishu_markdown("\n".join(c_lines))})
 
-        if change_lines:
-            elements.append({"tag": "markdown", "content": "\n".join(change_lines)})
-        else:
-            elements.append({"tag": "markdown", "content": "✨ 当前分支工作区无未提交改动。"})
-
-        if show_diff and diff_preview:
-            safe_diff = diff_preview.replace("```", "'''")
-            elements.append({"tag": "markdown", "content": f"```diff\n{safe_diff}\n```"})
-
-        # Sync & Diff actions
-        op_actions: List[Dict[str, Any]] = []
-        if can_write:
-            op_actions.append({
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": f"⬇️ Pull{f' ({behind})' if behind else ''}"},
-                "type": "primary" if behind > 0 else "default",
-                "value": {"action": "git_pull"},
-            })
-            op_actions.append({
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": f"⬆️ Push{f' ({ahead})' if ahead else ''}"},
-                "type": "primary" if ahead > 0 and not is_dirty else "default",
-                "value": {"action": "git_push"},
-            })
-        if is_dirty:
-            op_actions.append({
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": "🔼 收起 Diff" if show_diff else "🔍 查看 Diff"},
-                "type": "default",
-                "value": {"action": "git_diff_toggle", "show": not show_diff},
-            })
-        if can_write and is_dirty:
-            op_actions.append({
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": "📦 Stash 暂存"},
-                "type": "default",
-                "value": {"action": "git_stash", "op": "push"},
-            })
-        if can_write and stash_count > 0:
-            op_actions.append({
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": f"📤 Stash 弹出 ({stash_count})"},
-                "type": "default",
-                "value": {"action": "git_stash", "op": "pop"},
-            })
-        if op_actions:
-            elements.append({"tag": "action", "layout": "flow", "actions": op_actions})
-
-        # AI Synergy Row (Scheme 4)
-        ai_actions: List[Dict[str, Any]] = []
-        if has_conflicts and can_write:
-            ai_actions.append({
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": "🛠️ AI 协助解决冲突"},
-                "type": "danger",
-                "value": {"action": "git_ai_resolve_conflict"},
-            })
-        if is_dirty:
-            if can_write and not has_conflicts:
-                ai_actions.append({
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "✨ AI 生成 Commit 并提交"},
-                    "type": "primary",
-                    "value": {"action": "git_ai_commit"},
+        if non_conflict_cnt > 0:
+            if non_conflict_cnt <= _INLINE_FILE_LIMIT:
+                elements.append({
+                    "tag": "markdown",
+                    "content": _format_file_groups(staged, unstaged, untracked, max_per_group=6),
                 })
-            ai_actions.append({
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": "🔍 AI 审查当前变更"},
-                "type": "default",
-                "value": {"action": "git_ai_review"},
-            })
-        if ai_actions:
-            elements.append({"tag": "hr"})
-            elements.append({"tag": "markdown", "content": "🤖 **AI 协同快捷操作**（按需触发主 Agent 深度处理）："})
-            elements.append({"tag": "action", "layout": "flow", "actions": ai_actions})
+            else:
+                elements.append(
+                    build_collapsible_panel(
+                        f"📂 **变更文件清单**（共 {non_conflict_cnt} 个：暂存 {len(staged)} · 修改 {len(unstaged)} · 未跟踪 {len(untracked)}）",
+                        [
+                            {
+                                "tag": "markdown",
+                                "content": _format_file_groups(staged, unstaged, untracked, max_per_group=10),
+                            }
+                        ],
+                        expanded=False,
+                    )
+                )
+        elif not has_conflicts:
+            elements.append({"tag": "markdown", "content": "✨ **工作区干净** — 当前分支无未提交改动。"})
 
-        # Inline commit form when dirty and writable
-        if can_write and is_dirty and not has_conflicts:
+        # 3b. Optional Diff preview inside bordered panel
+        if show_diff:
+            if diff_preview:
+                safe_diff = diff_preview.replace("```", "'''")
+                diff_body = f"```diff\n{safe_diff}\n```"
+            else:
+                diff_body = "<font color='grey'>暂无可展示的文本 Diff（可能仅含未跟踪文件或二进制改动）。</font>"
+            elements.append(
+                build_collapsible_panel(
+                    "🔍 **Diff 变更预览**",
+                    [{"tag": "markdown", "content": diff_body}],
+                    expanded=True,
+                )
+            )
+
+        # 3c. Row 1: Aligned Sync & Diff toolbar
+        row1_cols: List[Dict[str, Any]] = []
+        if can_write:
+            row1_cols.append(
+                _col(
+                    _btn(
+                        f"⬇️ Pull({behind})" if behind > 0 else "⬇️ Pull",
+                        {"action": "git_pull"},
+                        btn_type="primary" if behind > 0 else "default",
+                    )
+                )
+            )
+            row1_cols.append(
+                _col(
+                    _btn(
+                        f"⬆️ Push({ahead})" if ahead > 0 else "⬆️ Push",
+                        {"action": "git_push"},
+                        btn_type="primary" if (ahead > 0 and not is_dirty) else "default",
+                    )
+                )
+            )
+        if is_dirty:
+            row1_cols.append(
+                _col(
+                    _btn(
+                        "🔼 收起 Diff" if show_diff else "🔍 Diff",
+                        {"action": "git_diff_toggle", "show": not show_diff},
+                    )
+                )
+            )
+        if row1_cols:
+            fm1 = "trisect" if len(row1_cols) == 3 else ("bisect" if len(row1_cols) == 2 else "none")
+            elements.append(_row(row1_cols, flex_mode=fm1))
+
+        # 3d. Row 2: Aligned Stash toolbar (only when relevant)
+        stash_cols: List[Dict[str, Any]] = []
+        if can_write and is_dirty:
+            stash_cols.append(_col(_btn("📦 暂存 Stash", {"action": "git_stash", "op": "push"})))
+        if can_write and stash_count > 0:
+            stash_cols.append(_col(_btn(f"📤 弹出 Stash({stash_count})", {"action": "git_stash", "op": "pop"})))
+        if stash_cols:
+            elements.append(_row(stash_cols, flex_mode="bisect" if len(stash_cols) == 2 else "none"))
+
+        # 3e. AI Synergy Section (Scheme 4)
+        ai_cols: List[Dict[str, Any]] = []
+        if has_conflicts and can_write:
+            ai_cols.append(
+                _col(
+                    _btn("🛠️ AI 解决冲突", {"action": "git_ai_resolve_conflict"}, btn_type="danger")
+                )
+            )
+        elif is_dirty and can_write:
+            ai_cols.append(
+                _col(
+                    _btn("✨ AI 生成并提交", {"action": "git_ai_commit"}, btn_type="primary")
+                )
+            )
+        if is_dirty or has_conflicts:
+            ai_cols.append(
+                _col(
+                    _btn(
+                        "🔍 AI 审查变更",
+                        {"action": "git_ai_review"},
+                        btn_type="primary" if not ai_cols else "default",
+                    )
+                )
+            )
+        if ai_cols:
             elements.append({"tag": "hr"})
             elements.append({
+                "tag": "markdown",
+                "text_size": "notation",
+                "content": "<font color='grey'>🤖 AI 协同（点击将触发主 Agent 自动执行）</font>",
+            })
+            elements.append(_row(ai_cols, flex_mode="bisect" if len(ai_cols) == 2 else "none"))
+
+        # 3f. Collapsible Manual Commit Drawer (keeps main screen clean)
+        if can_write and is_dirty and not has_conflicts:
+            commit_form = {
                 "tag": "form",
                 "name": "git_commit_form",
                 "elements": [
@@ -251,8 +440,8 @@ def build_git_panel_card(
                         "required": True,
                         "width": "fill",
                         "max_length": 200,
-                        "label": {"tag": "plain_text", "content": "快速提交（自动 git add -A）"},
-                        "placeholder": {"tag": "plain_text", "content": "例如：feat(git): add interactive git console"},
+                        "label": {"tag": "plain_text", "content": "提交信息（自动 git add -A）"},
+                        "placeholder": {"tag": "plain_text", "content": "如：feat(git): refine interactive card layout"},
                     },
                     {
                         "tag": "select_static",
@@ -265,45 +454,46 @@ def build_git_panel_card(
                         ],
                     },
                     {
-                        "tag": "column_set",
-                        "flex_mode": "none",
-                        "columns": [
-                            {
-                                "tag": "column",
-                                "width": "auto",
-                                "elements": [
-                                    {
-                                        "tag": "button",
-                                        "name": "git_commit_submit_btn",
-                                        "text": {"tag": "plain_text", "content": "✅ 立即提交"},
-                                        "type": "primary",
-                                        "action_type": "form_submit",
-                                        "value": {"action": "git_commit_submit"},
-                                    }
-                                ],
-                            }
-                        ],
+                        "tag": "button",
+                        "name": "git_commit_submit_btn",
+                        "text": {"tag": "plain_text", "content": "✅ 立即提交"},
+                        "type": "primary",
+                        "size": "small",
+                        "width": "fill",
+                        "action_type": "form_submit",
+                        "value": {"action": "git_commit_submit"},
                     },
                 ],
-            })
+            }
+            elements.append(
+                build_collapsible_panel(
+                    "📝 **手动提交**（自定义 Commit Message）",
+                    [commit_form],
+                    expanded=False,
+                )
+            )
 
+        # 3g. Collapsible Danger Drawer (admin-only discard with confirmation modal)
         if is_admin_user and unstaged:
-            elements.append({
-                "tag": "action",
-                "layout": "flow",
-                "actions": [
-                    {
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": "↩️ 放弃未暂存修改"},
-                        "type": "danger",
-                        "confirm": {
-                            "title": {"tag": "plain_text", "content": "确认放弃未暂存修改？"},
-                            "text": {"tag": "plain_text", "content": "将执行 `git checkout -- .`，丢弃所有已跟踪文件的未暂存修改且不可恢复。确定继续吗？"},
-                        },
-                        "value": {"action": "git_discard"},
-                    }
-                ],
-            })
+            discard_btn = _btn(
+                "↩️ 放弃所有未暂存修改 (git checkout -- .)",
+                {"action": "git_discard"},
+                btn_type="danger",
+                confirm={
+                    "title": {"tag": "plain_text", "content": "确认放弃未暂存修改？"},
+                    "text": {
+                        "tag": "plain_text",
+                        "content": "将执行 git checkout -- .，丢弃所有已跟踪文件的未暂存修改且不可恢复。确定继续吗？",
+                    },
+                },
+            )
+            elements.append(
+                build_collapsible_panel(
+                    "⚠️ **危险操作**（放弃本地未暂存修改）",
+                    [_row([_col(discard_btn)])],
+                    expanded=False,
+                )
+            )
 
     elif tab == "branches":
         all_branches = list(branches or [])
@@ -312,63 +502,44 @@ def build_git_panel_card(
         page_items = all_branches[(cur_page - 1) * _BRANCH_PAGE_SIZE : cur_page * _BRANCH_PAGE_SIZE]
 
         if not page_items:
-            elements.append({"tag": "markdown", "content": "📭 暂无本地分支记录。"})
+            elements.append({"tag": "markdown", "content": "📭 *暂无本地分支记录。*"})
         else:
             elements.append({
                 "tag": "markdown",
-                "content": f"🌿 **本地分支列表**（第 {cur_page}/{total_pages} 页 · 共 {len(all_branches)} 个）：",
+                "text_size": "notation",
+                "content": f"<font color='grey'>🌿 本地分支 · 共 {len(all_branches)} 个（第 {cur_page}/{total_pages} 页）</font>",
             })
-            for b in page_items:
-                b_name = b.get("name", "")
+            for idx, b in enumerate(page_items):
+                b_name = str(b.get("name") or "")
                 is_cur = bool(b.get("current"))
-                tag_str = "🌟 **(当前)**" if is_cur else ""
-                b_desc = f"**`{b_name}`** {tag_str}\n<font color='grey'>`{b.get('hash', '')}` · {b.get('rel_time', '')} · {_truncate(b.get('subject', ''), 48)}</font>"
-                cols: List[Dict[str, Any]] = [
-                    {
-                        "tag": "column",
-                        "width": "weighted",
-                        "weight": 1,
-                        "elements": [{"tag": "markdown", "content": sanitize_feishu_markdown(b_desc)}],
-                    }
-                ]
+                icon = "🌟" if is_cur else "🌿"
+                cur_tag = " · `当前`" if is_cur else ""
+                meta = f"`{b.get('hash', '')}` · {b.get('rel_time', '')} · {_truncate(b.get('subject', ''), 36)}"
+                b_md = f"{icon} **`{_truncate(b_name, 32)}`**{cur_tag}\n<font color='grey'>{sanitize_feishu_markdown(meta)}</font>"
+
+                cols: List[Dict[str, Any]] = [_col({"tag": "markdown", "content": b_md}, weight=1)]
                 if can_write and not is_cur:
-                    cols.append({
-                        "tag": "column",
-                        "width": "auto",
-                        "vertical_align": "center",
-                        "elements": [
-                            {
-                                "tag": "button",
-                                "size": "small",
-                                "text": {"tag": "plain_text", "content": "切换"},
-                                "type": "default",
-                                "value": {"action": "git_checkout", "branch": b_name, "page": cur_page},
-                            }
-                        ],
-                    })
-                elements.append({"tag": "column_set", "flex_mode": "none", "columns": cols})
+                    cols.append(
+                        _col(
+                            _btn(
+                                "切换",
+                                {"action": "git_checkout", "branch": b_name, "page": cur_page},
+                                width="default",
+                            ),
+                            auto=True,
+                            vertical_align="center",
+                        )
+                    )
+                elements.append(_row(cols))
+                if idx < len(page_items) - 1:
+                    elements.append({"tag": "hr"})
 
             if total_pages > 1:
-                p_btns = []
-                if cur_page > 1:
-                    p_btns.append({
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": "◀️ 上一页"},
-                        "type": "default",
-                        "value": {"action": "git_page", "tab": "branches", "page": cur_page - 1},
-                    })
-                if cur_page < total_pages:
-                    p_btns.append({
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": f"下一页 ({cur_page}/{total_pages}) ▶️"},
-                        "type": "default",
-                        "value": {"action": "git_page", "tab": "branches", "page": cur_page + 1},
-                    })
-                elements.append({"tag": "action", "layout": "flow", "actions": p_btns})
+                elements.append({"tag": "hr"})
+                elements.append(_build_pager_row("branches", cur_page, total_pages))
 
         if can_write:
-            elements.append({"tag": "hr"})
-            elements.append({
+            create_form = {
                 "tag": "form",
                 "name": "git_create_branch_form",
                 "elements": [
@@ -378,31 +549,28 @@ def build_git_panel_card(
                         "required": True,
                         "width": "fill",
                         "max_length": 100,
-                        "label": {"tag": "plain_text", "content": "新建并切换分支"},
+                        "label": {"tag": "plain_text", "content": "新分支名称"},
                         "placeholder": {"tag": "plain_text", "content": "例如：feat/new-git-console"},
                     },
                     {
-                        "tag": "column_set",
-                        "flex_mode": "none",
-                        "columns": [
-                            {
-                                "tag": "column",
-                                "width": "auto",
-                                "elements": [
-                                    {
-                                        "tag": "button",
-                                        "name": "git_create_branch_btn",
-                                        "text": {"tag": "plain_text", "content": "🌿 创建并切换"},
-                                        "type": "primary",
-                                        "action_type": "form_submit",
-                                        "value": {"action": "git_create_branch_submit"},
-                                    }
-                                ],
-                            }
-                        ],
+                        "tag": "button",
+                        "name": "git_create_branch_btn",
+                        "text": {"tag": "plain_text", "content": "🌿 创建并切换"},
+                        "type": "primary",
+                        "size": "small",
+                        "width": "fill",
+                        "action_type": "form_submit",
+                        "value": {"action": "git_create_branch_submit"},
                     },
                 ],
-            })
+            }
+            elements.append(
+                build_collapsible_panel(
+                    "➕ **新建并切换分支**",
+                    [create_form],
+                    expanded=False,
+                )
+            )
 
     else:
         # TAB 3: COMMIT LOG
@@ -412,70 +580,54 @@ def build_git_panel_card(
         page_items = all_commits[(cur_page - 1) * _LOG_PAGE_SIZE : cur_page * _LOG_PAGE_SIZE]
 
         if not page_items:
-            elements.append({"tag": "markdown", "content": "📭 当前仓库暂无提交历史。"})
+            elements.append({"tag": "markdown", "content": "📭 *当前仓库暂无提交历史。*"})
         else:
             elements.append({
                 "tag": "markdown",
-                "content": f"📜 **最近提交记录**（第 {cur_page}/{total_pages} 页 · 共 {len(all_commits)} 条）：",
+                "text_size": "notation",
+                "content": f"<font color='grey'>📜 最近提交 · 共 {len(all_commits)} 条（第 {cur_page}/{total_pages} 页）</font>",
             })
-            for cm in page_items:
-                sh = cm.get("short_hash", "")
+            for idx, cm in enumerate(page_items):
+                sh = str(cm.get("short_hash") or "")
                 is_exp = bool(expanded_commit and expanded_commit == sh)
-                line_md = (
-                    f"**`{sh}`** {_truncate(cm.get('subject', ''), 64)}\n"
-                    f"<font color='grey'>{cm.get('author', '')} · {cm.get('rel_time', '')}</font>"
+                header_md = (
+                    f"**`{sh}`** {sanitize_feishu_markdown(_truncate(cm.get('subject', ''), 48))}\n"
+                    f"<font color='grey'>{sanitize_feishu_markdown(str(cm.get('author') or ''))} · {cm.get('rel_time', '')}</font>"
                 )
-                if is_exp and commit_detail_text:
-                    safe_det = commit_detail_text.replace("```", "'''")
-                    line_md += f"\n```\n{safe_det}\n```"
-                elements.append({
-                    "tag": "column_set",
-                    "flex_mode": "none",
-                    "columns": [
-                        {
-                            "tag": "column",
-                            "width": "weighted",
-                            "weight": 1,
-                            "elements": [{"tag": "markdown", "content": sanitize_feishu_markdown(line_md)}],
-                        },
-                        {
-                            "tag": "column",
-                            "width": "auto",
-                            "vertical_align": "top",
-                            "elements": [
-                                {
-                                    "tag": "button",
-                                    "size": "small",
-                                    "text": {"tag": "plain_text", "content": "🔼 收起" if is_exp else "🔍 详情"},
-                                    "type": "primary" if is_exp else "default",
-                                    "value": {
+                elements.append(
+                    _row(
+                        [
+                            _col({"tag": "markdown", "content": header_md}, weight=1),
+                            _col(
+                                _btn(
+                                    "🔼 收起" if is_exp else "详情",
+                                    {
                                         "action": "git_commit_detail",
                                         "hash": "" if is_exp else sh,
                                         "page": cur_page,
                                     },
-                                }
-                            ],
-                        },
-                    ],
-                })
+                                    btn_type="primary" if is_exp else "default",
+                                    width="default",
+                                ),
+                                auto=True,
+                                vertical_align="center",
+                            ),
+                        ]
+                    )
+                )
+                # Render expanded commit detail at FULL width below the row (never squeezed in a narrow column)
+                if is_exp and commit_detail_text:
+                    safe_det = commit_detail_text.replace("```", "'''")
+                    elements.append({
+                        "tag": "markdown",
+                        "content": f"```\n{safe_det}\n```",
+                    })
+                if idx < len(page_items) - 1:
+                    elements.append({"tag": "hr"})
 
             if total_pages > 1:
-                p_btns = []
-                if cur_page > 1:
-                    p_btns.append({
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": "◀️ 上一页"},
-                        "type": "default",
-                        "value": {"action": "git_page", "tab": "log", "page": cur_page - 1},
-                    })
-                if cur_page < total_pages:
-                    p_btns.append({
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": f"下一页 ({cur_page}/{total_pages}) ▶️"},
-                        "type": "default",
-                        "value": {"action": "git_page", "tab": "log", "page": cur_page + 1},
-                    })
-                elements.append({"tag": "action", "layout": "flow", "actions": p_btns})
+                elements.append({"tag": "hr"})
+                elements.append(_build_pager_row("log", cur_page, total_pages))
 
     elements.append(create_footer())
     return {
