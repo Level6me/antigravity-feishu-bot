@@ -1028,6 +1028,10 @@ _MODEL_CAPACITY_MODEL_RE = re.compile(
     r"no capacity available for model\s+([A-Za-z0-9_.\-]+)",
     re.IGNORECASE,
 )
+_TRANSIENT_ENTITY_NOT_FOUND_RE = re.compile(
+    r"(?:⚠|⚠️)?\s*(?:NOT_FOUND\s*\(code\s*404\)\s*:\s*Requested entity was not found|Requested entity was not found\s*\(code\s*404\)|code\s*404[^.\n]{0,40}Requested entity was not found)",
+    re.IGNORECASE,
+)
 
 
 def is_gemini_safety_filter_block(text: str = "") -> bool:
@@ -1042,6 +1046,14 @@ def is_model_capacity_error(text: str = "") -> bool:
     if not text:
         return False
     return bool(_MODEL_CAPACITY_ERROR_RE.search(str(text)))
+
+
+def is_transient_entity_not_found_error(text: str = "") -> bool:
+    """Return True if a short standalone model/CLI response is a transient HTTP 404 NOT_FOUND error."""
+    s = str(text or "").strip()
+    if not s or len(s) > 400:
+        return False
+    return bool(_TRANSIENT_ENTITY_NOT_FOUND_RE.search(s))
 
 
 def extract_capacity_error_model(text: str = "") -> str:
@@ -1108,6 +1120,18 @@ def detect_and_format_agent_system_error(raw_text: str = "", model_name: str = "
             "Q: 请选择下一步操作：\n"
             "- /model\n"
             "- /quota\n"
+            "[/CHOICE_CARD]"
+        )
+    if is_transient_entity_not_found_error(raw_text):
+        err_model = model_name or "当前模型"
+        return (
+            "⚠️ **[上游模型或会话实体瞬时不可用 / HTTP 404 NOT_FOUND]**\n\n"
+            f"模型 **`{err_model}`** 在服务端返回 `Requested entity was not found`（已自动重建会话重试但仍未恢复，常见于模型端点短暂维护或已下线）。\n\n"
+            "💡 可直接发送消息重试，或点击下方 **`/model`** 临时切换其他可用模型继续推进任务。\n\n"
+            "[CHOICE_CARD]\n"
+            "Q: 请选择下一步操作：\n"
+            "- /model\n"
+            "- /status\n"
             "[/CHOICE_CARD]"
         )
     return None
@@ -3150,6 +3174,49 @@ async def execute_antigravity(
                     pass
                 return {"has_reply": False, "returncode": process.returncode or -1, "is_error": True, "is_quota_error": False, "is_capacity_error": False, "infra_auto_retry": True}
             
+            # 拦截 agy 将 `⚠ NOT_FOUND (code 404): Requested entity was not found.` 当作普通结果文本输出的情况：
+            # 首次命中时立即淘汰陈旧 ACP/温池进程并无感重建重试；若已完成部分工具步数则注入简短续跑提示，避免重复执行。
+            candidate_raw_reply = (final_reply or accumulated_text or "").strip()
+            is_transient_not_found = (
+                is_transient_entity_not_found_error(candidate_raw_reply)
+                or is_transient_entity_not_found_error(stream_error_msg)
+            )
+            if is_transient_not_found and not is_quota_exhausted and not is_capacity_error:
+                if infra_retry_used < 1 and attempt < HARD_MAX_ATTEMPTS:
+                    infra_retry_used += 1
+                    log.warning(
+                        f"[Executor] Attempt {attempt} hit transient 404 NOT_FOUND in chat {chat_id} "
+                        f"(tools={len(completed_tool_steps)}). Evicting stale warm/ACP session for automatic retry."
+                    )
+                    if completed_tool_steps:
+                        done_tail = " -> ".join(completed_tool_steps[-8:])
+                        session_data["_budget_retry_context"] = (
+                            "\n[Transient 404 Auto-Recovery / 瞬时 404 自动重建续跑]\n"
+                            f"- 前序回合已完成工具步骤 ({len(completed_tool_steps)}步)：{done_tail}\n"
+                            "- 上游模型连接刚发生瞬时 404 已自动重建会话，请基于工作区当前实际文件状态直接继续收尾，勿重复已完成的修改。\n"
+                            "[/Transient 404 Auto-Recovery]\n"
+                        )
+                    try:
+                        await sess.close()
+                    except Exception:
+                        pass
+                    return {
+                        "has_reply": False,
+                        "returncode": -404,
+                        "is_error": True,
+                        "is_quota_error": False,
+                        "is_capacity_error": False,
+                        "infra_auto_retry": True,
+                    }
+                else:
+                    formatted_404 = detect_and_format_agent_system_error(
+                        candidate_raw_reply or stream_error_msg,
+                        model_name=session_data.get("model", ""),
+                    )
+                    if formatted_404:
+                        final_reply = formatted_404
+                        is_error = True
+
             reply_text = final_reply or accumulated_text.strip() or ""
             raw_reply_before_clean = reply_text
             reply_text = re.sub(r'^Warning: conversation ".*?" not found\.?\r?\n*', '', reply_text).strip()
@@ -3217,7 +3284,7 @@ async def execute_antigravity(
                 }
 
             # 若成功提取到模型有效回复，说明本轮核心任务/文本已正常生成交付，不可判定为执行失败或追加故障诊断
-            if reply_text and not is_quota_exhausted and not is_capacity_error:
+            if reply_text and not is_quota_exhausted and not is_capacity_error and not is_transient_not_found:
                 is_error = False
                 session_data["last_execution_error"] = False
                 session_data.pop("_capacity_tainted_conv", None)
@@ -3322,7 +3389,7 @@ async def execute_antigravity(
                 except Exception as e:
                     log.error(f"Failed to process turn transcript post-actions: {e}")
             
-            if not is_quota_exhausted and not is_capacity_error and reply_text:
+            if not is_quota_exhausted and not is_capacity_error and not is_transient_not_found and reply_text:
                 if os.path.exists(log_file_path):
                     await _sync_conversation_id_from_log(log_file_path)
 
@@ -3379,7 +3446,7 @@ async def execute_antigravity(
                 stats.record_tokens(approx_tokens)
 
             choice_card_data = None
-            if not is_error or is_capacity_error:
+            if not is_error or is_capacity_error or is_transient_not_found:
                 reply_text, choice_card_data = extract_choice_card_data(
                     reply_text,
                     transcript_path=transcript_path,
