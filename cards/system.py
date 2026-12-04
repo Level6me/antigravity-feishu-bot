@@ -317,7 +317,7 @@ def build_help_card(is_admin_user: bool = False, plugins=None, active_tab: str =
                 "content": (
                     "📁 **项目与工作区工程：**\n"
                     "• `/project` : 弹出项目管理器（支持内联新建/克隆项目、设根目录、置顶切换与翻页）\n"
-                    "• `/git [status|log|diff|branch|pull|push|commit <说明>|stash]` : 弹出 Git 交互控制台（含分支/日志/提交表单与 AI 写提交、审变更、解冲突）\n"
+                    "• `/git [status|diff|branch|log|pull|push|commit <说明>|checkout <分支>|stash]` : 打开 Git 交互控制台（支持 Pull/Push 实时 `□■` 进度条、分支/历史/折叠提交表单与 AI 写提交、审变更、解冲突）\n"
                     "• `/adddir [add|remove|clear|路径]` : 挂载/管理额外工作区目录（多仓库协同 `--add-dir`）\n"
                     f"• `/mode [auto|accept-edits|plan]` : 切换{'后台 ACP' if desktop_mode else 'CLI'} 执行模式（支持 ACP 原地热切换）\n"
                     "• `/note` : 记事本看板（支持内联添加、原卡展开详情、删除与清空）\n"
@@ -459,8 +459,8 @@ def build_help_card(is_admin_user: bool = False, plugins=None, active_tab: str =
         "horizontal_spacing": "small",
         "columns": [
             _qbtn("📁 项目", {"action": "user_choice", "choice": "/project", "label": "项目管理"}, "default" if launch_row else "primary"),
+            _qbtn("🌿 Git", {"action": "user_choice", "choice": "/git", "label": "Git 控制台"}),
             _qbtn("🤖 模型", {"action": "user_choice", "choice": "/model", "label": "切换模型"}),
-            _qbtn("⏱️ 任务", {"action": "open_cron_panel"}),
         ],
     }
     quick_row_2 = {
@@ -468,10 +468,18 @@ def build_help_card(is_admin_user: bool = False, plugins=None, active_tab: str =
         "flex_mode": "trisect",
         "horizontal_spacing": "small",
         "columns": [
+            _qbtn("⏱️ 任务", {"action": "open_cron_panel"}),
             _qbtn("🧠 记忆", {"action": "user_choice", "choice": "/memory", "label": "偏好记忆"}),
             _qbtn("📝 记事", {"action": "user_choice", "choice": "/note", "label": "记事本"}),
+        ],
+    }
+    clear_row = {
+        "tag": "column_set",
+        "flex_mode": "none",
+        "horizontal_spacing": "small",
+        "columns": [
             _qbtn(
-                "🧹 清空",
+                "🧹 清空当前对话上下文",
                 {"action": "user_choice", "choice": "/clear", "label": "清空上下文"},
                 btn_type="danger",
                 confirm={
@@ -485,7 +493,7 @@ def build_help_card(is_admin_user: bool = False, plugins=None, active_tab: str =
     elements.append({"tag": "hr"})
     if launch_row:
         elements.append(launch_row)
-    elements.extend([quick_row_1, quick_row_2])
+    elements.extend([quick_row_1, quick_row_2, clear_row])
 
     elements.append(create_footer())
 
