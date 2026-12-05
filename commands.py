@@ -966,9 +966,30 @@ async def handle_slash_command(user_text, message_id, chat_id, session_data, run
         await asyncio.get_running_loop().run_in_executor(None, lambda: send_reply_sdk(message_id, reply_text))
         return True, user_text
         
-    elif user_text.startswith("/memory"):
-        memories = await get_profile_async(chat_id)
-        memory_card = CardBuilder.build_memory_card(memories)
+    elif first_word.lower() in ("/memory", "/pref"):
+        memories = list(await get_profile_async(chat_id))
+        mem_args = user_text[len(first_word):].strip()
+        notice = ""
+        page = 1
+        add_match = re.match(r"^add(?:\s+([\s\S]*))?$", mem_args, re.IGNORECASE) if mem_args else None
+        if add_match is not None:
+            mem_txt = (add_match.group(1) or "").strip()
+            if not mem_txt:
+                await asyncio.get_running_loop().run_in_executor(
+                    None,
+                    lambda: send_reply_sdk(
+                        message_id,
+                        "❌ 请在 `/memory add` 后填写要保存的偏好内容（支持多行、不限字数）。",
+                    ),
+                )
+                return True, user_text
+            memories.append(mem_txt)
+            await save_profile_async(chat_id, memories)
+            page = max(1, (len(memories) + 9) // 10)
+            notice = f"已通过指令保存新偏好（{len(mem_txt)} 字）"
+        elif mem_args:
+            notice = "提示：如需命令行直写超长偏好，请使用 `/memory add <内容>`"
+        memory_card = CardBuilder.build_memory_card(memories, page=page, notice=notice)
         await asyncio.get_running_loop().run_in_executor(None, lambda: send_interactive_card_sdk(message_id, memory_card))
         return True, user_text
         

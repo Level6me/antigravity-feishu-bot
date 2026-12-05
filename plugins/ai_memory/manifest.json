@@ -4,6 +4,6 @@
   "version": "2.0.0",
   "author": "Antigravity",
   "description": "管理个人的长期对话偏好与全局 AI 记忆库，并在大模型对话前自动注入偏好上下文",
-  "commands": ["/memory"],
+  "commands": ["/memory", "/pref"],
   "enabled": true
 }

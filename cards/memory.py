@@ -62,8 +62,14 @@ def build_memory_card(memories, project_memory_summary=None, show_add_form: bool
                 {
                     "tag": "input",
                     "name": "memory_text",
+                    "input_type": "multiline_text",
+                    "width": "fill",
+                    "max_length": 1000,
+                    "rows": 3,
+                    "auto_resize": True,
+                    "max_rows": 8,
                     "label": {"tag": "plain_text", "content": "新增个人长期偏好 / AI 行为设定"},
-                    "placeholder": {"tag": "plain_text", "content": "例如：写代码默认用 Python 3.12 并附带类型注解"},
+                    "placeholder": {"tag": "plain_text", "content": "支持多行输入（最多 1000 字）；超长提示词可直接发 /memory add <内容>"},
                 },
                 {
                     "tag": "column_set",
@@ -143,6 +149,8 @@ def build_memory_card(memories, project_memory_summary=None, show_add_form: bool
         elements.append({"tag": "hr"})
 
         for idx, m in page_items:
+            raw_m = str(m)
+            display_m = raw_m if len(raw_m) <= 300 else f"{raw_m[:300]}…\n_(共 {len(raw_m)} 字，完整内容已生效)_"
             columns = [
                 {
                     "tag": "column",
@@ -151,7 +159,7 @@ def build_memory_card(memories, project_memory_summary=None, show_add_form: bool
                     "elements": [
                         {
                             "tag": "markdown",
-                            "content": f"🔹 {sanitize_feishu_markdown(str(m))}"
+                            "content": f"🔹 {sanitize_feishu_markdown(display_m)}"
                         }
                     ]
                 },
