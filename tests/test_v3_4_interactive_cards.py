@@ -138,16 +138,51 @@ class TestV34InteractiveCards(unittest.IsolatedAsyncioTestCase):
             self.assertLess(raw.index("zeta_proj"), raw.index("alpha_proj"))
 
     def test_06_s1_inline_form_auto_mode_and_slim_l3_payload(self):
+        def _assert_no_form_in_collapsible(node, in_collapsible=False):
+            if isinstance(node, dict):
+                tag = node.get("tag")
+                if in_collapsible and tag == "form":
+                    self.fail("Feishu Card 2.0 forbids `form` nested inside `collapsible_panel` (ErrCode 200621)")
+                next_in = in_collapsible or (tag == "collapsible_panel")
+                for v in node.values():
+                    _assert_no_form_in_collapsible(v, next_in)
+            elif isinstance(node, list):
+                for item in node:
+                    _assert_no_form_in_collapsible(item, in_collapsible)
+
+        s1_collapsed = CardBuilder.build_typesafe_config_card(
+            api_key="ts_live_abcd1234efgh",
+            enabled=True,
+            model="jev-latest",
+            base_url="https://custom.example.com/v1",
+            tier="copilot",
+            auto_mode=False,
+            show_credentials_form=False,
+        )
+        _assert_no_form_in_collapsible(s1_collapsed)
+        self.assertIn("自定义模型 / 网关端点 / Key", json.dumps(s1_collapsed, ensure_ascii=False))
+
         s1_card = CardBuilder.build_typesafe_config_card(
             api_key="ts_live_abcd1234efgh",
             enabled=True,
             model="jev-latest",
+            base_url="https://custom.example.com/v1",
             tier="copilot",
             auto_mode=False,
             show_credentials_form=True,
         )
+        _assert_no_form_in_collapsible(s1_card)
+        body_els = (s1_card.get("body") or {}).get("elements") or []
+        top_forms = [el for el in body_els if isinstance(el, dict) and el.get("tag") == "form"]
+        self.assertEqual(len(top_forms), 1)
+        self.assertEqual(top_forms[0].get("name"), "typesafe_cred_form")
+
         s1_raw = json.dumps(s1_card, ensure_ascii=False)
         self.assertIn("typesafe_cred_form", s1_raw)
+        self.assertIn("ts_api_key", s1_raw)
+        self.assertIn("ts_base_url", s1_raw)
+        self.assertIn("ts_model", s1_raw)
+        self.assertIn("ts_form_submit_btn", s1_raw)
         self.assertIn("锁定手动模式", s1_raw)
         self.assertNotIn("ts_live_abcd1234efgh", s1_raw)  # Masked in display
 

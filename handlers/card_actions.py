@@ -2166,7 +2166,7 @@ def _do_p2_card_action_trigger_impl(data: P2CardActionTrigger) -> P2CardActionTr
         return _respond_card_sync_or_patch(
             _do_toggle_ts_form,
             card_message_id,
-            "请在卡片安全表单中填写凭据（不在聊天留痕）" if show_f else "已收起凭据表单",
+            "已展开配置表单（可修改模型 / 网关端点 / Key）" if show_f else "已收起配置表单",
             toast_type="info",
         )
 

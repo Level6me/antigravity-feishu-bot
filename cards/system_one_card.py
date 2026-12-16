@@ -78,14 +78,9 @@ def build_typesafe_config_card(
     adv_elements: List[Dict[str, Any]] = [
         {
             "tag": "column_set",
-            "flex_mode": "trisect",
+            "flex_mode": "bisect",
             "horizontal_spacing": "small",
             "columns": [
-                _ts_btn(
-                    "🔼 收起凭据" if show_credentials_form else "🔐 配置凭据",
-                    {"action": "toggle_typesafe_form", "show": not show_credentials_form},
-                    "primary" if not show_credentials_form else "default",
-                ),
                 _ts_btn(
                     "🛑 停用网关" if enabled else "🟢 启用网关",
                     {"action": "toggle_typesafe_enabled"},
@@ -103,53 +98,6 @@ def build_typesafe_config_card(
             ],
         }
     ]
-    if show_credentials_form:
-        adv_elements.append({
-            "tag": "form",
-            "name": "typesafe_cred_form",
-            "elements": [
-                {
-                    "tag": "input",
-                    "name": "ts_api_key",
-                    "label": {"tag": "plain_text", "content": "TypeSafe API Key（留空则保持原 Key 不变）"},
-                    "placeholder": {"tag": "plain_text", "content": "输入新 Key 安全直写服务端 .env（不在群聊留痕）"},
-                },
-                {
-                    "tag": "input",
-                    "name": "ts_base_url",
-                    "default_value": base_url or "",
-                    "label": {"tag": "plain_text", "content": "自定义 Base URL（留空或填 default 使用官方默认）"},
-                    "placeholder": {"tag": "plain_text", "content": "https://api.typesafe.ai/v1"},
-                },
-                {
-                    "tag": "input",
-                    "name": "ts_model",
-                    "default_value": model or "jev-latest",
-                    "label": {"tag": "plain_text", "content": "决策网关模型名称"},
-                    "placeholder": {"tag": "plain_text", "content": "jev-latest 或 decision-model-preview"},
-                },
-                {
-                    "tag": "column_set",
-                    "flex_mode": "none",
-                    "columns": [
-                        {
-                            "tag": "column",
-                            "width": "auto",
-                            "elements": [
-                                {
-                                    "tag": "button",
-                                    "name": "ts_form_submit_btn",
-                                    "text": {"tag": "plain_text", "content": "✅ 安全保存并热生效"},
-                                    "type": "primary",
-                                    "action_type": "form_submit",
-                                    "value": {"action": "typesafe_form_submit"},
-                                }
-                            ],
-                        }
-                    ],
-                },
-            ],
-        })
 
     elements = [
         {"tag": "markdown", "content": "\n".join(content_lines)},
@@ -174,12 +122,82 @@ def build_typesafe_config_card(
                 _ts_btn("✓ jev-1.13" if model == "jev-1.13.0" else "jev-1.13", {"action": "set_typesafe_model", "model": "jev-1.13.0"}, "primary" if model == "jev-1.13.0" else "default"),
             ],
         },
+        {
+            "tag": "column_set",
+            "flex_mode": "none",
+            "horizontal_spacing": "small",
+            "columns": [
+                _ts_btn(
+                    "🔼 收起配置表单" if show_credentials_form else "🔧 自定义模型 / 网关端点 / Key",
+                    {"action": "toggle_typesafe_form", "show": not show_credentials_form},
+                    "default" if show_credentials_form else ("primary" if not has_key else "default"),
+                ),
+            ],
+        },
+    ]
+
+    # Top-level form: Feishu Card 2.0 forbids `form` nested inside `collapsible_panel` (ErrCode 200621)
+    if show_credentials_form:
+        elements.append({
+            "tag": "form",
+            "name": "typesafe_cred_form",
+            "elements": [
+                {
+                    "tag": "input",
+                    "name": "ts_api_key",
+                    "width": "fill",
+                    "label": {"tag": "plain_text", "content": "API Key（留空保持原 Key 不变）"},
+                    "placeholder": {"tag": "plain_text", "content": "输入新 Key 安全直写服务端 .env（不在群聊留痕）"},
+                },
+                {
+                    "tag": "input",
+                    "name": "ts_base_url",
+                    "width": "fill",
+                    "default_value": base_url or "",
+                    "label": {"tag": "plain_text", "content": "网关端点 Base URL（留空或填 default 用官方默认）"},
+                    "placeholder": {"tag": "plain_text", "content": "https://api.typesafe.ai/v1"},
+                },
+                {
+                    "tag": "input",
+                    "name": "ts_model",
+                    "width": "fill",
+                    "default_value": model or "jev-latest",
+                    "label": {"tag": "plain_text", "content": "自定义模型名称"},
+                    "placeholder": {"tag": "plain_text", "content": "jev-latest 或 decision-model-preview"},
+                },
+                {
+                    "tag": "column_set",
+                    "flex_mode": "none",
+                    "columns": [
+                        {
+                            "tag": "column",
+                            "width": "weighted",
+                            "weight": 1,
+                            "elements": [
+                                {
+                                    "tag": "button",
+                                    "name": "ts_form_submit_btn",
+                                    "text": {"tag": "plain_text", "content": "✅ 安全保存并热生效"},
+                                    "type": "primary",
+                                    "size": "small",
+                                    "width": "fill",
+                                    "action_type": "form_submit",
+                                    "value": {"action": "typesafe_form_submit"},
+                                }
+                            ],
+                        }
+                    ],
+                },
+            ],
+        })
+
+    elements.append(
         build_collapsible_panel(
             f"⚙️ 高级配置（网关: {'开' if enabled else '关'} · Key: {masked_key}）",
             adv_elements,
-            expanded=bool(show_credentials_form),
-        ),
-    ]
+            expanded=False,
+        )
+    )
 
     elements.append(create_footer())
 
