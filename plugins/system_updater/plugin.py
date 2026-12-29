@@ -7,6 +7,7 @@ import json
 import shutil
 import tempfile
 import threading
+import time
 import asyncio
 import subprocess
 from typing import Optional, Tuple
@@ -269,7 +270,15 @@ class SystemUpdaterPlugin(BasePlugin):
                     try:
                         _atomic_write_text(
                             pending_file,
-                            json.dumps({"chat_id": chat_id, "message_id": message_id, "old_version": old_version}, ensure_ascii=False),
+                            json.dumps(
+                                {
+                                    "chat_id": chat_id,
+                                    "message_id": message_id,
+                                    "old_version": old_version,
+                                    "timestamp": time.time(),
+                                },
+                                ensure_ascii=False,
+                            ),
                         )
                     except Exception as ex:
                         log.error(f"Failed to write .update_pending.json: {ex}")

@@ -161,6 +161,93 @@ async def _patched_handle_data_frame(self, frame):
 _ws_client_mod.Client._handle_data_frame = _patched_handle_data_frame
 
 
+_POST_UPDATE_NOTICE_MAX_AGE_SEC = 600.0
+
+
+def _consume_pending_update_notice(
+    base_dir: str,
+    db_consumer,
+    *,
+    max_age_sec: float = _POST_UPDATE_NOTICE_MAX_AGE_SEC,
+    now: float | None = None,
+):
+    """Atomically consume pending post-update notices from BOTH file and DB.
+
+    Always drains both `.update_pending.json` and SQLite `pending_update_notice`
+    so a single `/update` can never trigger a second phantom notification on a
+    later normal restart, and drops stale notices older than `max_age_sec`.
+    """
+    current_ts = time.time() if now is None else float(now)
+    file_data = None
+    file_mtime = None
+    pending_file = os.path.join(base_dir, ".update_pending.json")
+    buzzer_file = os.path.join(base_dir, ".update_buzzer_pending")
+
+    if os.path.exists(pending_file):
+        try:
+            file_mtime = os.path.getmtime(pending_file)
+        except Exception:
+            file_mtime = None
+        try:
+            with open(pending_file, "r", encoding="utf-8") as f:
+                parsed = json.load(f)
+            if isinstance(parsed, dict):
+                file_data = parsed
+        except Exception as e:
+            log.error(f"Error reading .update_pending.json: {e}")
+        finally:
+            try:
+                os.remove(pending_file)
+            except FileNotFoundError:
+                pass
+            except Exception as e:
+                log.error(f"Error removing .update_pending.json: {e}")
+
+    db_data = None
+    if callable(db_consumer):
+        try:
+            parsed_db = db_consumer()
+            if isinstance(parsed_db, dict):
+                db_data = parsed_db
+        except Exception as e:
+            log.error(f"Error clearing pending_update_notice from DB: {e}")
+
+    data = file_data or db_data
+    if not data:
+        return None
+
+    raw_ts = data.get("timestamp")
+    notice_ts = None
+    if raw_ts is not None:
+        try:
+            notice_ts = float(raw_ts)
+        except (TypeError, ValueError):
+            notice_ts = None
+    if notice_ts is None and file_data is not None and file_mtime is not None:
+        notice_ts = float(file_mtime)
+
+    if notice_ts is not None and max_age_sec > 0 and (current_ts - notice_ts) > max_age_sec:
+        age_sec = int(current_ts - notice_ts)
+        log.warning(
+            f"[PostUpdate] Dropping stale update notice (age={age_sec}s > {int(max_age_sec)}s, "
+            f"message_id={data.get('message_id')})"
+        )
+        try:
+            if os.path.exists(buzzer_file):
+                os.remove(buzzer_file)
+        except Exception:
+            pass
+        return None
+
+    try:
+        with open(buzzer_file, "w", encoding="utf-8") as bf:
+            bf.write("pending")
+    except Exception:
+        pass
+
+    return data
+
+
 async def main():
     app_state.main_loop = asyncio.get_running_loop()
     log.info("Starting Lark WS Client...")
@@ -171,24 +258,11 @@ async def main():
         from commands import get_version_string
         from cards.common import create_footer
         from lark_client import send_interactive_card_sdk, send_reply_sdk
-        
-        data = None
-        pending_file = os.path.join(BASE_DIR, ".update_pending.json")
-        if os.path.exists(pending_file):
-            try:
-                with open(pending_file, "r") as f:
-                    data = json.load(f)
-                os.remove(pending_file)
-                try:
-                    with open(os.path.join(BASE_DIR, ".update_buzzer_pending"), "w") as bf:
-                        bf.write("pending")
-                except Exception:
-                    pass
-            except Exception as e:
-                log.error(f"Error reading .update_pending.json: {e}")
 
-        if not data:
-            data = await asyncio.get_running_loop().run_in_executor(None, get_and_clear_pending_update_notice)
+        data = await asyncio.get_running_loop().run_in_executor(
+            None,
+            lambda: _consume_pending_update_notice(BASE_DIR, get_and_clear_pending_update_notice),
+        )
 
         if data:
             message_id = data.get("message_id")
